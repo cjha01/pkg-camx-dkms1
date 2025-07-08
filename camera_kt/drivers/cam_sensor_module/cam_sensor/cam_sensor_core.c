@@ -935,13 +935,15 @@ int32_t cam_sensor_driver_cmd(struct cam_sensor_ctrl_t *s_ctrl,
 				goto free_power_settings;
 			}
 
-			if (!strcmp(HDMI_SENSOR_NAME,s_ctrl->io_master_info.client->name))
-			{
-				cam_hdmi_bdg_set_cam_ctrl(s_ctrl);
-			}
-			if (!strcmp(DP_SENSOR_NAME,s_ctrl->io_master_info.client->name))
-			{
-				cam_dp_bdg_set_cam_ctrl(s_ctrl);
+			if (s_ctrl->io_master_info.client) {
+				if (!strcmp(HDMI_SENSOR_NAME,s_ctrl->io_master_info.client->name))
+				{
+					cam_hdmi_bdg_set_cam_ctrl(s_ctrl);
+				}
+				if (!strcmp(DP_SENSOR_NAME,s_ctrl->io_master_info.client->name))
+				{
+					cam_dp_bdg_set_cam_ctrl(s_ctrl);
+				}
 			}
 		}
 
