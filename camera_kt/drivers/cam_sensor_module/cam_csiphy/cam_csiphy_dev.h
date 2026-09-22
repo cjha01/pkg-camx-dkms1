@@ -52,6 +52,7 @@
 #define CSIPHY_QMARGIN_PGM_DELAY         8
 
 #define CSIPHY_MAX_INSTANCES_PER_PHY     3
+#define CSIPHY_MAX_INSTANCES_PER_AGGREG_RX_PHY 6
 
 #define CSIPHY_QMARGIN_CMN_STATUS_REG_COUNT  11
 
@@ -286,6 +287,16 @@ struct cam_csiphy_param {
 };
 
 /**
+ * cam_lanes_assigned_info     :  Provides info on each lane assign
+ * @lane_assign                :  Lane sensor will be using
+ * @lane_assign_cnt            :  Number of sensors having same lane assign
+ */
+struct cam_lanes_assigned_info {
+	int16_t                    lane_assign;
+	uint8_t                    lane_assign_cnt;
+};
+
+/**
  * struct csiphy_device
  * @device_name:                Device name
  * @pdev:                       Platform device
@@ -319,6 +330,7 @@ struct cam_csiphy_param {
  * @ops:                        KMD operations
  * @crm_cb:                     Callback API pointers
  * @enable_irq_dump:            Debugfs variable to enable hw IRQ register dump
+ * @is_aggregator_rx           : Is PHY an RX for aggregator
  */
 struct csiphy_device {
 	char                           device_name[CAM_CTX_DEV_NAME_MAX_LENGTH];
@@ -336,7 +348,7 @@ struct csiphy_device {
 	uint8_t                        num_irq_registers;
 	struct cam_subdev              v4l2_dev_str;
 	struct cam_csiphy_param        csiphy_info[
-					CSIPHY_MAX_INSTANCES_PER_PHY];
+					CSIPHY_MAX_INSTANCES_PER_AGGREG_RX_PHY];
 	uint32_t                       clk_lane;
 	uint8_t                        rx_clk_src_idx;
 	uint32_t                       acquire_count;
@@ -345,7 +357,7 @@ struct csiphy_device {
 	uint32_t                       cpas_handle;
 	uint64_t                       current_data_rate;
 	uint64_t                       csiphy_cpas_cp_reg_mask[
-					CSIPHY_MAX_INSTANCES_PER_PHY];
+					CSIPHY_MAX_INSTANCES_PER_AGGREG_RX_PHY];
 	uint8_t                        session_max_device_support;
 	uint8_t                        combo_mode;
 	uint8_t                        cphy_dphy_combo_mode;
@@ -353,6 +365,10 @@ struct csiphy_device {
 	struct cam_req_mgr_kmd_ops     ops;
 	struct cam_req_mgr_crm_cb     *crm_cb;
 	bool                           enable_irq_dump;
+	bool                           is_aggregator_rx;
+	uint32_t                       lanes_enabled;
+	struct cam_lanes_assigned_info lanes_assigned[
+					CSIPHY_MAX_INSTANCES_PER_AGGREG_RX_PHY];
 	struct csiphy_qmargin_sweep_data qmargin_data;
 };
 
