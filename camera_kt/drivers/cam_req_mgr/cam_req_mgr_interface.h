@@ -198,6 +198,8 @@ enum cam_req_mgr_device_id {
  * @CAM_REQ_MGR_LINK_EVT_RESUME          : resumes the link which was paused
  * @CAM_REQ_MGR_LINK_EVT_SOF_FREEZE      : request manager has detected an
  *                                         sof freeze
+ * @CAM_REQ_MGR_LINK_EVT_UPDATE_PROPERTIES : Notify sub devices of the
+ *                                         properties updating
  * @CAM_REQ_MGR_LINK_EVT_MAX             : invalid event type
  */
 enum cam_req_mgr_link_evt_type {
@@ -205,6 +207,7 @@ enum cam_req_mgr_link_evt_type {
 	CAM_REQ_MGR_LINK_EVT_PAUSE,
 	CAM_REQ_MGR_LINK_EVT_RESUME,
 	CAM_REQ_MGR_LINK_EVT_SOF_FREEZE,
+	CAM_REQ_MGR_LINK_EVT_UPDATE_PROPERTIES,
 	CAM_REQ_MGR_LINK_EVT_MAX,
 };
 
@@ -377,6 +380,7 @@ struct cam_req_mgr_link_evt_data {
 	enum cam_req_mgr_link_evt_type evt_type;
 	union {
 		enum cam_req_mgr_device_error error;
+		uint32_t properties_mask;
 	} u;
 };
 
