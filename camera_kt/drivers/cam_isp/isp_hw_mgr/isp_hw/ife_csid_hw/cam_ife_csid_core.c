@@ -129,6 +129,10 @@ static int cam_ife_csid_get_format_rdi(
 			*decode_fmt = 0x1;
 			*plain_fmt = 0x0;
 			break;
+		case CAM_FORMAT_PLAIN16_8:
+			*decode_fmt = 0x1;
+			*plain_fmt = 0x1;
+			break;
 		default:
 			rc = -EINVAL;
 			break;
