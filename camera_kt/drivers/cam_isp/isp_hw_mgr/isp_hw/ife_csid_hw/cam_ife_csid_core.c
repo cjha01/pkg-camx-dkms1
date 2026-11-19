@@ -712,6 +712,8 @@ int cam_ife_csid_cid_reserve(struct cam_ife_csid_hw *csid_hw,
 	uint32_t valid_vc_dt;
 	uint32_t res_type;
 	struct cam_csid_soc_private *soc_priv;
+	uint32_t *vc, *dt;
+	uint32_t per_port_vc[1], per_port_dt[1];
 
 	if (!csid_hw || !csid_hw->csid_info) {
 		CAM_ERR(CAM_ISP, "Data is NULL");
@@ -774,16 +776,30 @@ int cam_ife_csid_cid_reserve(struct cam_ife_csid_hw *csid_hw,
 		goto end;
 	}
 
-	valid_vc_dt = cid_reserv->in_port->num_valid_vc_dt;
+	/*
+	 * Under per-port acquire the vc/dt comes from the sensor group's
+	 * registration, not from in_port: the acquiring context may be
+	 * reserving this CID on a sibling's behalf, so its own in_port says
+	 * nothing about the vc/dt the CID has to carry. Single pair only, as
+	 * in reference camera/'s cam_ife_csid_get_cid().
+	 */
+	if (cid_reserv->per_port_acquire && cid_reserv->in_port->per_port_en) {
+		per_port_vc[0] = cid_reserv->vc;
+		per_port_dt[0] = cid_reserv->dt;
+		vc = per_port_vc;
+		dt = per_port_dt;
+		valid_vc_dt = 1;
+	} else {
+		vc = cid_reserv->in_port->vc;
+		dt = cid_reserv->in_port->dt;
+		valid_vc_dt = cid_reserv->in_port->num_valid_vc_dt;
+	}
 
 	/* CSID  CSI2 v2.0 supports 31 vc  */
 	for (i = 0; i < valid_vc_dt; i++) {
-		if (cid_reserv->in_port->vc[i] > 0x1f ||
-			cid_reserv->in_port->dt[i] > 0x3f) {
+		if (vc[i] > 0x1f || dt[i] > 0x3f) {
 			CAM_ERR(CAM_ISP, "CSID:%d Invalid vc:%d or dt: %d",
-				csid_hw->hw_intf->hw_idx,
-				cid_reserv->in_port->vc[i],
-				cid_reserv->in_port->dt[i]);
+				csid_hw->hw_intf->hw_idx, vc[i], dt[i]);
 			rc = -EINVAL;
 			goto end;
 		}
@@ -956,6 +972,12 @@ int cam_ife_csid_cid_reserve(struct cam_ife_csid_hw *csid_hw,
 				csid_hw->hw_intf->hw_idx,
 				cid_reserv->res_id,
 				csid_hw->rdi_res[cid_reserv->res_id].res_state);
+			/*
+			 * One physical RDI carries exactly one stream, not even
+			 * between per-port siblings. The code is load-bearing:
+			 * -EAGAIN, like -EINVAL, is the dynamic-RDI retry
+			 * signal the HW manager's candidate walk consumes.
+			 */
 			rc = -EAGAIN;
 			goto end;
 		}
@@ -984,9 +1006,7 @@ int cam_ife_csid_cid_reserve(struct cam_ife_csid_hw *csid_hw,
 
 	rc = cam_ife_csid_cid_get(csid_hw,
 		&cid_reserv->node_res,
-		cid_reserv->in_port->vc,
-		cid_reserv->in_port->dt,
-		cid_reserv->in_port->num_valid_vc_dt);
+		vc, dt, valid_vc_dt);
 	if (rc) {
 		CAM_ERR(CAM_ISP, "CSID:%d CID Reserve failed res_type %d",
 			csid_hw->hw_intf->hw_idx,
@@ -1183,20 +1203,30 @@ static bool cam_ife_csid_is_resolution_supported(struct cam_ife_csid_hw *csid_hw
 	return supported;
 }
 
-int cam_ife_csid_path_reserve(struct cam_ife_csid_hw *csid_hw,
-	struct cam_csid_hw_reserve_resource_args  *reserve)
+/*
+ * As in cam_ife_csid_cid_reserve(): under per-port the vc/dt belongs to the
+ * group's registration, and the path must agree with the CID it was handed.
+ */
+static inline bool cam_ife_csid_is_per_port_reserve(
+	struct cam_csid_hw_reserve_resource_args *reserve)
 {
-	int rc = 0, i, id;
-	struct cam_ife_csid_path_cfg    *path_data;
-	struct cam_isp_resource_node    *res;
-	bool                             is_rdi = false;
-	uint32_t                         width = 0;
+	return reserve->per_port_acquire && reserve->in_port->per_port_en;
+}
 
-	/* CSID  CSI2 v2.0 supports 31 vc */
-	if (reserve->sync_mode >= CAM_ISP_HW_SYNC_MAX) {
-		CAM_ERR(CAM_ISP, "CSID: %d Sync Mode: %d",
-			csid_hw->hw_intf->hw_idx, reserve->sync_mode);
-		return -EINVAL;
+/* Shared by reserve and by the per-port re-dress */
+static int cam_ife_csid_validate_path_vc_dt(
+	struct cam_ife_csid_hw                   *csid_hw,
+	struct cam_csid_hw_reserve_resource_args *reserve)
+{
+	int i;
+
+	if (cam_ife_csid_is_per_port_reserve(reserve)) {
+		if (reserve->dt > 0x3f || reserve->vc > 0x1f) {
+			CAM_ERR(CAM_ISP, "CSID:%d Invalid per-port vc:%d dt:%d",
+				csid_hw->hw_intf->hw_idx, reserve->vc, reserve->dt);
+			return -EINVAL;
+		}
+		return 0;
 	}
 
 	for (i = 0; i < reserve->in_port->num_valid_vc_dt; i++) {
@@ -1204,122 +1234,33 @@ int cam_ife_csid_path_reserve(struct cam_ife_csid_hw *csid_hw,
 			reserve->in_port->vc[i] > 0x1f) {
 			CAM_ERR(CAM_ISP, "CSID:%d Invalid vc:%d dt %d",
 				csid_hw->hw_intf->hw_idx,
-				reserve->in_port->vc[i], reserve->in_port->dt[i]);
-			rc = -EINVAL;
-			goto end;
+				reserve->in_port->vc[i],
+				reserve->in_port->dt[i]);
+			return -EINVAL;
 		}
 	}
 
-	switch (reserve->res_id) {
-	case CAM_IFE_PIX_PATH_RES_IPP:
-		if (csid_hw->ipp_res.res_state !=
-			CAM_ISP_RESOURCE_STATE_AVAILABLE) {
-			CAM_DBG(CAM_ISP,
-				"CSID:%d IPP resource not available %d",
-				csid_hw->hw_intf->hw_idx,
-				csid_hw->ipp_res.res_state);
-			rc = -EINVAL;
-			goto end;
-		}
+	return 0;
+}
 
-		if (cam_ife_csid_is_ipp_ppp_format_supported(
-				reserve->in_port->format)) {
-			CAM_ERR(CAM_ISP,
-				"CSID:%d res id:%d un support format %d",
-				csid_hw->hw_intf->hw_idx, reserve->res_id,
-				reserve->in_port->format);
-			rc = -EINVAL;
-			goto end;
-		}
+/*
+ * Deliberately programs no hardware - on this CSID generation every register
+ * write happens later, in init_hw/start - so it is safe to run a second time
+ * on an already-reserved path. The per-port re-dress
+ * (cam_ife_csid_update_res_data()) relies on exactly that.
+ */
+static int cam_ife_csid_fill_path_data(
+	struct cam_ife_csid_hw                   *csid_hw,
+	struct cam_csid_hw_reserve_resource_args *reserve,
+	struct cam_isp_resource_node             *res,
+	bool                                      is_rdi)
+{
+	int rc = 0;
+	struct cam_ife_csid_path_cfg    *path_data;
+	uint32_t                         width = 0;
+	bool                             per_port_acquire;
 
-		/* assign the IPP resource */
-		res = &csid_hw->ipp_res;
-		CAM_DBG(CAM_ISP,
-			"CSID:%d IPP resource:%d acquired successfully",
-			csid_hw->hw_intf->hw_idx, res->res_id);
-
-		break;
-	case CAM_IFE_PIX_PATH_RES_PPP:
-		if (csid_hw->ppp_res.res_state !=
-			CAM_ISP_RESOURCE_STATE_AVAILABLE) {
-			CAM_DBG(CAM_ISP,
-				"CSID:%d PPP resource not available %d",
-				csid_hw->hw_intf->hw_idx,
-				csid_hw->ppp_res.res_state);
-			rc = -EINVAL;
-			goto end;
-		}
-
-		if (cam_ife_csid_is_ipp_ppp_format_supported(
-				reserve->in_port->format)) {
-			CAM_ERR(CAM_ISP,
-				"CSID:%d res id:%d unsupported format %d",
-				csid_hw->hw_intf->hw_idx, reserve->res_id,
-				reserve->in_port->format);
-			rc = -EINVAL;
-			goto end;
-		}
-
-		/* assign the PPP resource */
-		res = &csid_hw->ppp_res;
-		CAM_DBG(CAM_ISP,
-			"CSID:%d PPP resource:%d acquired successfully",
-			csid_hw->hw_intf->hw_idx, res->res_id);
-
-		break;
-	case CAM_IFE_PIX_PATH_RES_RDI_0:
-	case CAM_IFE_PIX_PATH_RES_RDI_1:
-	case CAM_IFE_PIX_PATH_RES_RDI_2:
-	case CAM_IFE_PIX_PATH_RES_RDI_3:
-		if (csid_hw->rdi_res[reserve->res_id].res_state !=
-			CAM_ISP_RESOURCE_STATE_AVAILABLE) {
-			CAM_DBG(CAM_ISP,
-				"CSID:%d RDI:%d resource not available %d",
-				csid_hw->hw_intf->hw_idx,
-				reserve->res_id,
-				csid_hw->rdi_res[reserve->res_id].res_state);
-			rc = -EINVAL;
-			goto end;
-		} else {
-			res = &csid_hw->rdi_res[reserve->res_id];
-			CAM_DBG(CAM_ISP,
-				"CSID:%d RDI resource:%d acquire success",
-				csid_hw->hw_intf->hw_idx,
-				res->res_id);
-			is_rdi = true;
-		}
-
-		break;
-	case CAM_IFE_PIX_PATH_RES_UDI_0:
-	case CAM_IFE_PIX_PATH_RES_UDI_1:
-	case CAM_IFE_PIX_PATH_RES_UDI_2:
-		id = reserve->res_id - CAM_IFE_PIX_PATH_RES_UDI_0;
-		if (csid_hw->udi_res[id].res_state !=
-			CAM_ISP_RESOURCE_STATE_AVAILABLE) {
-			CAM_DBG(CAM_ISP,
-				"CSID:%d UDI:%d resource not available %d",
-				csid_hw->hw_intf->hw_idx,
-				reserve->res_id,
-				csid_hw->udi_res[id].res_state);
-			rc = -EINVAL;
-			goto end;
-		} else {
-			res = &csid_hw->udi_res[id];
-			CAM_DBG(CAM_ISP,
-				"CSID:%d UDI resource:%d acquire success",
-				csid_hw->hw_intf->hw_idx,
-				res->res_id);
-		}
-
-		break;
-	default:
-		CAM_ERR(CAM_ISP, "CSID:%d Invalid res id:%d",
-			csid_hw->hw_intf->hw_idx, reserve->res_id);
-		rc = -EINVAL;
-		goto end;
-	}
-
-	res->res_state = CAM_ISP_RESOURCE_STATE_RESERVED;
+	per_port_acquire = cam_ife_csid_is_per_port_reserve(reserve);
 	path_data = (struct cam_ife_csid_path_cfg   *)res->res_priv;
 
 	path_data->cid = reserve->cid;
@@ -1366,6 +1307,13 @@ int cam_ife_csid_path_reserve(struct cam_ife_csid_hw *csid_hw,
 		break;
 
 	default:
+		if (per_port_acquire) {
+			/* single vc/dt only in this mode, so no vc1/dt1 */
+			path_data->dt = reserve->dt;
+			path_data->vc = reserve->vc;
+			break;
+		}
+
 		path_data->dt = reserve->in_port->dt[0];
 		path_data->vc = reserve->in_port->vc[0];
 		if (reserve->in_port->num_valid_vc_dt) {
@@ -1457,11 +1405,236 @@ int cam_ife_csid_path_reserve(struct cam_ife_csid_hw *csid_hw,
 		csid_hw->hw_intf->hw_idx, reserve->res_id,
 		path_data->width, path_data->height);
 	reserve->node_res = res;
+	/*
+	 * Per-CSID, not per-path, so with per-port these hold whichever
+	 * context reserved last. Harmless - every context registers the same
+	 * event_cb and the error dispatch keys off hw_idx - but priv is now
+	 * only a last-reserver record: do not gate error reporting on it.
+	 */
 	csid_hw->event_cb = reserve->event_cb;
 	csid_hw->priv = reserve->priv;
 
 end:
 	return rc;
+}
+
+int cam_ife_csid_path_reserve(struct cam_ife_csid_hw *csid_hw,
+	struct cam_csid_hw_reserve_resource_args  *reserve)
+{
+	int rc = 0, id;
+	struct cam_isp_resource_node    *res;
+	bool                             is_rdi = false;
+
+	/* CSID  CSI2 v2.0 supports 31 vc */
+	if (reserve->sync_mode >= CAM_ISP_HW_SYNC_MAX) {
+		CAM_ERR(CAM_ISP, "CSID: %d Sync Mode: %d",
+			csid_hw->hw_intf->hw_idx, reserve->sync_mode);
+		return -EINVAL;
+	}
+
+	rc = cam_ife_csid_validate_path_vc_dt(csid_hw, reserve);
+	if (rc)
+		goto end;
+
+	switch (reserve->res_id) {
+	case CAM_IFE_PIX_PATH_RES_IPP:
+		if (csid_hw->ipp_res.res_state !=
+			CAM_ISP_RESOURCE_STATE_AVAILABLE) {
+			CAM_DBG(CAM_ISP,
+				"CSID:%d IPP resource not available %d",
+				csid_hw->hw_intf->hw_idx,
+				csid_hw->ipp_res.res_state);
+			rc = -EINVAL;
+			goto end;
+		}
+
+		if (cam_ife_csid_is_ipp_ppp_format_supported(
+				reserve->in_port->format)) {
+			CAM_ERR(CAM_ISP,
+				"CSID:%d res id:%d un support format %d",
+				csid_hw->hw_intf->hw_idx, reserve->res_id,
+				reserve->in_port->format);
+			rc = -EINVAL;
+			goto end;
+		}
+
+		/* assign the IPP resource */
+		res = &csid_hw->ipp_res;
+		CAM_DBG(CAM_ISP,
+			"CSID:%d IPP resource:%d acquired successfully",
+			csid_hw->hw_intf->hw_idx, res->res_id);
+
+		break;
+	case CAM_IFE_PIX_PATH_RES_PPP:
+		if (csid_hw->ppp_res.res_state !=
+			CAM_ISP_RESOURCE_STATE_AVAILABLE) {
+			CAM_DBG(CAM_ISP,
+				"CSID:%d PPP resource not available %d",
+				csid_hw->hw_intf->hw_idx,
+				csid_hw->ppp_res.res_state);
+			rc = -EINVAL;
+			goto end;
+		}
+
+		if (cam_ife_csid_is_ipp_ppp_format_supported(
+				reserve->in_port->format)) {
+			CAM_ERR(CAM_ISP,
+				"CSID:%d res id:%d unsupported format %d",
+				csid_hw->hw_intf->hw_idx, reserve->res_id,
+				reserve->in_port->format);
+			rc = -EINVAL;
+			goto end;
+		}
+
+		/* assign the PPP resource */
+		res = &csid_hw->ppp_res;
+		CAM_DBG(CAM_ISP,
+			"CSID:%d PPP resource:%d acquired successfully",
+			csid_hw->hw_intf->hw_idx, res->res_id);
+
+		break;
+	case CAM_IFE_PIX_PATH_RES_RDI_0:
+	case CAM_IFE_PIX_PATH_RES_RDI_1:
+	case CAM_IFE_PIX_PATH_RES_RDI_2:
+	case CAM_IFE_PIX_PATH_RES_RDI_3:
+		if (csid_hw->rdi_res[reserve->res_id].res_state !=
+			CAM_ISP_RESOURCE_STATE_AVAILABLE) {
+			CAM_DBG(CAM_ISP,
+				"CSID:%d RDI:%d resource not available %d",
+				csid_hw->hw_intf->hw_idx,
+				reserve->res_id,
+				csid_hw->rdi_res[reserve->res_id].res_state);
+			/* -EINVAL advances the retry-walk; see cid_reserve() */
+			rc = -EINVAL;
+			goto end;
+		} else {
+			res = &csid_hw->rdi_res[reserve->res_id];
+			CAM_DBG(CAM_ISP,
+				"CSID:%d RDI resource:%d acquire success",
+				csid_hw->hw_intf->hw_idx,
+				res->res_id);
+			is_rdi = true;
+		}
+
+		break;
+	case CAM_IFE_PIX_PATH_RES_UDI_0:
+	case CAM_IFE_PIX_PATH_RES_UDI_1:
+	case CAM_IFE_PIX_PATH_RES_UDI_2:
+		id = reserve->res_id - CAM_IFE_PIX_PATH_RES_UDI_0;
+		if (csid_hw->udi_res[id].res_state !=
+			CAM_ISP_RESOURCE_STATE_AVAILABLE) {
+			CAM_DBG(CAM_ISP,
+				"CSID:%d UDI:%d resource not available %d",
+				csid_hw->hw_intf->hw_idx,
+				reserve->res_id,
+				csid_hw->udi_res[id].res_state);
+			rc = -EINVAL;
+			goto end;
+		} else {
+			res = &csid_hw->udi_res[id];
+			CAM_DBG(CAM_ISP,
+				"CSID:%d UDI resource:%d acquire success",
+				csid_hw->hw_intf->hw_idx,
+				res->res_id);
+		}
+
+		break;
+	default:
+		CAM_ERR(CAM_ISP, "CSID:%d Invalid res id:%d",
+			csid_hw->hw_intf->hw_idx, reserve->res_id);
+		rc = -EINVAL;
+		goto end;
+	}
+
+	res->res_state = CAM_ISP_RESOURCE_STATE_RESERVED;
+
+	/*
+	 * Set here rather than in the HW manager, so a node recycled from a
+	 * previous session can never come back with a stale claim.
+	 */
+	res->is_per_port_acquire = cam_ife_csid_is_per_port_reserve(reserve);
+	res->linked = false;
+
+	rc = cam_ife_csid_fill_path_data(csid_hw, reserve, res, is_rdi);
+
+end:
+	return rc;
+}
+
+/*
+ * The first context to acquire in a per-port group reserves paths for siblings
+ * that have not acquired yet, so it has no choice but to fill them from its
+ * own in_port. Without this re-dress every sibling would inherit the first
+ * acquirer's geometry, format and event callback.
+ *
+ * Reference camera/ passes its struct cam_isp_hw_mgr_res through the
+ * equivalent command; this takes the resource node directly, to keep a
+ * HW-manager type out of the HW layer's interface.
+ */
+static int cam_ife_csid_update_res_data(struct cam_ife_csid_hw *csid_hw,
+	void *cmd_args)
+{
+	struct cam_csid_resource_update           *res_update = cmd_args;
+	struct cam_csid_hw_reserve_resource_args  *reserve;
+	struct cam_isp_resource_node              *res;
+	bool                                       is_rdi;
+	int                                        rc;
+
+	if (!res_update || !res_update->res || !res_update->csid_acquire ||
+		!res_update->csid_acquire->in_port ||
+		!res_update->csid_acquire->out_port) {
+		CAM_ERR(CAM_ISP, "CSID:%d invalid res update args",
+			csid_hw->hw_intf->hw_idx);
+		return -EINVAL;
+	}
+
+	res = res_update->res;
+	reserve = res_update->csid_acquire;
+
+	/*
+	 * Only a node still carrying the group's placeholder data may be
+	 * re-dressed, so a second context cannot overwrite the in_port of the
+	 * one that already claimed this path.
+	 */
+	if (!res->is_per_port_acquire) {
+		CAM_ERR(CAM_ISP,
+			"CSID:%d res:%d already claimed, not available for re-dress state:%d",
+			csid_hw->hw_intf->hw_idx, res->res_id, res->res_state);
+		return -EBUSY;
+	}
+
+	/*
+	 * Refilling path_data under a running path would take effect at its
+	 * next init_hw with no indication anything had changed.
+	 */
+	if (res->res_state != CAM_ISP_RESOURCE_STATE_RESERVED) {
+		CAM_ERR(CAM_ISP,
+			"CSID:%d res:%d unexpected state:%d for re-dress",
+			csid_hw->hw_intf->hw_idx, res->res_id, res->res_state);
+		return -EBUSY;
+	}
+
+	rc = cam_ife_csid_validate_path_vc_dt(csid_hw, reserve);
+	if (rc)
+		return rc;
+
+	is_rdi = (res->res_id >= CAM_IFE_PIX_PATH_RES_RDI_0 &&
+		res->res_id <= CAM_IFE_PIX_PATH_RES_RDI_3);
+
+	rc = cam_ife_csid_fill_path_data(csid_hw, reserve, res, is_rdi);
+	if (rc) {
+		CAM_ERR(CAM_ISP, "CSID:%d res:%d re-dress failed rc:%d",
+			csid_hw->hw_intf->hw_idx, res->res_id, rc);
+		return rc;
+	}
+
+	/* What the -EBUSY test above reads */
+	res->is_per_port_acquire = false;
+
+	CAM_DBG(CAM_ISP, "CSID:%d res:%d re-dressed with vc:%u dt:%u",
+		csid_hw->hw_intf->hw_idx, res->res_id, reserve->vc, reserve->dt);
+
+	return 0;
 }
 
 static int cam_ife_csid_enable_hw(struct cam_ife_csid_hw  *csid_hw)
@@ -3779,8 +3952,6 @@ static int cam_ife_csid_release(void *hw_priv,
 	res = (struct cam_isp_resource_node *)release_args;
 
 	mutex_lock(&csid_hw->hw_info->hw_mutex);
-	csid_hw->event_cb = NULL;
-	csid_hw->priv = NULL;
 	if ((res->res_type == CAM_ISP_RESOURCE_CID &&
 		res->res_id >= CAM_IFE_CSID_CID_MAX) ||
 		(res->res_type == CAM_ISP_RESOURCE_PIX_PATH &&
@@ -3817,9 +3988,17 @@ static int cam_ife_csid_release(void *hw_priv,
 		if (csid_hw->csi2_reserve_cnt)
 			csid_hw->csi2_reserve_cnt--;
 
-		if (!csid_hw->csi2_reserve_cnt)
+		if (!csid_hw->csi2_reserve_cnt) {
 			memset(&csid_hw->csi2_rx_cfg, 0,
 				sizeof(struct cam_ife_csid_csi2_rx_cfg));
+			/*
+			 * Last consumer only: clearing the token on every
+			 * release let the first context out blind the bottom
+			 * half while a sibling was still streaming.
+			 */
+			csid_hw->event_cb = NULL;
+			csid_hw->priv = NULL;
+		}
 
 		CAM_DBG(CAM_ISP, "CSID:%d res id :%d cnt:%d reserv cnt:%d res_state:%d",
 			 csid_hw->hw_intf->hw_idx,
@@ -3937,6 +4116,35 @@ end:
 	return rc;
 }
 
+/*
+ * PIX_PATH only: a CID is marked STREAMING by cam_ife_csid_enable_csi2()
+ * without any path being live, so counting CIDs would misreport the block as
+ * busy. Caller must hold csid_hw->lock_state, under which
+ * cam_ife_csid_start() publishes res_state.
+ */
+static uint32_t cam_ife_csid_streaming_path_cnt(
+	struct cam_ife_csid_hw *csid_hw)
+{
+	uint32_t i, cnt = 0;
+
+	for (i = 0; i <= CAM_IFE_PIX_PATH_RES_RDI_3; i++) {
+		if (csid_hw->rdi_res[i].res_state ==
+			CAM_ISP_RESOURCE_STATE_STREAMING)
+			cnt++;
+	}
+	for (i = 0; i < CAM_IFE_CSID_UDI_MAX; i++) {
+		if (csid_hw->udi_res[i].res_state ==
+			CAM_ISP_RESOURCE_STATE_STREAMING)
+			cnt++;
+	}
+	if (csid_hw->ipp_res.res_state == CAM_ISP_RESOURCE_STATE_STREAMING)
+		cnt++;
+	if (csid_hw->ppp_res.res_state == CAM_ISP_RESOURCE_STATE_STREAMING)
+		cnt++;
+
+	return cnt;
+}
+
 static int cam_ife_csid_init_hw(void *hw_priv,
 	void *init_args, uint32_t arg_size)
 {
@@ -3945,6 +4153,8 @@ static int cam_ife_csid_init_hw(void *hw_priv,
 	struct cam_hw_info                     *csid_hw_info;
 	struct cam_isp_resource_node           *res;
 	const struct cam_ife_csid_reg_offset   *csid_reg;
+	uint32_t                                streaming_cnt;
+	unsigned long                           flags;
 
 	if (!hw_priv || !init_args ||
 		(arg_size != sizeof(struct cam_isp_resource_node))) {
@@ -4016,6 +4226,28 @@ static int cam_ife_csid_init_hw(void *hw_priv,
 			csid_hw->hw_intf->hw_idx,
 			res->res_type);
 		break;
+	}
+
+	/*
+	 * csid_rst_stb drives a block-level reset (CSI2 RX and every path
+	 * state machine), not a per-path one. With per-port a sibling can init
+	 * on a CSID another context is live on, so resetting here would glitch
+	 * the streaming sibling - the open_count guard in
+	 * cam_ife_csid_enable_hw() does not cover this call site.
+	 *
+	 * A cold start still resets as before: streaming_cnt is 0 until
+	 * cam_ife_csid_start() runs.
+	 */
+	spin_lock_irqsave(&csid_hw->lock_state, flags);
+	streaming_cnt = cam_ife_csid_streaming_path_cnt(csid_hw);
+	spin_unlock_irqrestore(&csid_hw->lock_state, flags);
+
+	if (streaming_cnt) {
+		CAM_DBG(CAM_ISP,
+			"CSID:%d skip block reset, %u path(s) streaming (res_type:%d res_id:%d)",
+			csid_hw->hw_intf->hw_idx, streaming_cnt,
+			res->res_type, res->res_id);
+		goto end;
 	}
 
 	rc = cam_ife_csid_reset_regs(csid_hw, true);
@@ -4140,6 +4372,15 @@ static int cam_ife_csid_start(void *hw_priv, void *start_args,
 	if (!csid_hw->device_enabled)
 		cam_ife_csid_csi2_irq_ctrl(csid_hw, true);
 	csid_hw->device_enabled = 1;
+	/*
+	 * Re-arm the one-shot FATAL latch on every context start: the clear in
+	 * cam_ife_csid_enable_hw() sits behind the open_count > 1 early return,
+	 * so a sibling holding the CSID enabled across another context's
+	 * recovery would leave the latch set for good. Deliberately not done
+	 * by clearing device_enabled on stop the way camera/ does - that field
+	 * is per-block and unrefcounted.
+	 */
+	csid_hw->fatal_err_detected = false;
 
 	CAM_DBG(CAM_ISP, "CSID:%d res_type :%d res_id:%d",
 		csid_hw->hw_intf->hw_idx, res->res_type, res->res_id);
@@ -4232,6 +4473,9 @@ static int cam_ife_csid_stop(void *hw_priv,
 	struct cam_csid_hw_stop_args         *csid_stop;
 	uint32_t  i;
 	uint32_t res_mask = 0;
+	uint32_t streaming_cnt = 0;
+	uint32_t stop_path_cnt = 0;
+	bool disable_shared_rx = false;
 	unsigned long flags;
 
 	if (!hw_priv || !stop_args ||
@@ -4255,10 +4499,45 @@ static int cam_ife_csid_stop(void *hw_priv,
 	/* Report the CSI2 RX status of the stream being stopped to CSIPHY */
 	cam_ife_csid_send_cdr_sweep_csi2_rx_vals(csid_hw, 0);
 
+	/*
+	 * device_enabled and the CSI2 RX IRQ control are per-CSID, not
+	 * per-path, so tearing them down on the first sibling's stop would
+	 * blind one that is still streaming. PIX_PATH only on both sides: a
+	 * CID-only stop halts no path and is not the last one out.
+	 */
+	for (i = 0; i < csid_stop->num_res; i++) {
+		if (csid_stop->node_res[i]->res_type == CAM_ISP_RESOURCE_PIX_PATH)
+			stop_path_cnt++;
+	}
+
+	/*
+	 * The scan, the last-path comparison and the rx/irq teardown must all
+	 * happen inside one acquisition of lock_state. Sampling the counts and
+	 * acting on them afterwards would let a sibling path reach STREAMING in
+	 * between, and this stop would disable the RX it just started using.
+	 */
 	spin_lock_irqsave(&csid_hw->lock_state, flags);
-	csid_hw->device_enabled = 0;
-	cam_ife_csid_csi2_irq_ctrl(csid_hw, false);
+
+	streaming_cnt = cam_ife_csid_streaming_path_cnt(csid_hw);
+
+	if (stop_path_cnt && streaming_cnt <= stop_path_cnt) {
+		csid_hw->device_enabled = 0;
+		cam_ife_csid_csi2_irq_ctrl(csid_hw, false);
+		disable_shared_rx = true;
+	}
+
 	spin_unlock_irqrestore(&csid_hw->lock_state, flags);
+
+	if (disable_shared_rx)
+		CAM_DBG(CAM_ISP,
+			"CSID:%d last streaming path (streaming_cnt:%d stop_path_cnt:%d), disabled shared rx/irq",
+			csid_hw->hw_intf->hw_idx, streaming_cnt,
+			stop_path_cnt);
+	else
+		CAM_DBG(CAM_ISP,
+			"CSID:%d keeping shared rx/irq up (streaming_cnt:%d stop_path_cnt:%d)",
+			csid_hw->hw_intf->hw_idx, streaming_cnt,
+			stop_path_cnt);
 
 	/* Stop the resource first */
 	for (i = 0; i < csid_stop->num_res; i++) {
@@ -4710,6 +4989,9 @@ static int cam_ife_csid_process_cmd(void *hw_priv,
 	case CAM_ISP_HW_CMD_CSID_CHANGE_HALT_MODE:
 		rc = cam_ife_csid_halt(csid_hw, cmd_args);
 		break;
+	case CAM_ISP_HW_CMD_UPDATE_CSID_RES_DATA:
+		rc = cam_ife_csid_update_res_data(csid_hw, cmd_args);
+		break;
 	default:
 		CAM_ERR(CAM_ISP, "CSID:%d unsupported cmd:%d",
 			csid_hw->hw_intf->hw_idx, cmd_type);
@@ -4786,21 +5068,15 @@ static int cam_csid_evt_bottom_half_handler(
 	evt_payload = (struct cam_csid_evt_payload *)evt_payload_priv;
 	csid_reg = csid_hw->csid_info->csid_reg;
 
-	if (!csid_hw->event_cb || !csid_hw->priv) {
+	/*
+	 * Only event_cb is checked: the dispatch resolves affected contexts
+	 * from event_info->hw_idx and never dereferences csid_hw->priv.
+	 */
+	if (!csid_hw->event_cb) {
 		CAM_ERR_RATE_LIMIT(CAM_ISP,
-			"hw_idx %d Invalid args %pK %pK",
+			"hw_idx %d Invalid args %pK",
 			csid_hw->hw_intf->hw_idx,
-			csid_hw->event_cb,
-			csid_hw->priv);
-		goto end;
-	}
-
-	if (csid_hw->priv != evt_payload->priv) {
-		CAM_ERR_RATE_LIMIT(CAM_ISP,
-			"hw_idx %d priv mismatch %pK, %pK",
-			csid_hw->hw_intf->hw_idx,
-			csid_hw->priv,
-			evt_payload->priv);
+			csid_hw->event_cb);
 		goto end;
 	}
 
@@ -4924,7 +5200,6 @@ static int cam_csid_handle_hw_err_irq(
 	}
 
 	evt_payload->evt_type = evt_type;
-	evt_payload->priv = csid_hw->priv;
 	evt_payload->hw_idx = csid_hw->hw_intf->hw_idx;
 
 	for (i = 0; i < CAM_IFE_CSID_IRQ_REG_MAX; i++)

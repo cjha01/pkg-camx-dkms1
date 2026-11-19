@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * Copyright (c) 2017-2021, The Linux Foundation. All rights reserved.
- * Copyright (c) 2023 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
 #ifndef _CAM_ISP_HW_H_
@@ -140,6 +140,9 @@ enum cam_isp_hw_cmd_type {
 	CAM_ISP_HW_CMD_DYNAMIC_CLOCK_UPDATE,
 	CAM_ISP_HW_DUMP_HW_SRC_CLK_RATE,
 	CAM_ISP_HW_CMD_TPG_SET_PATTERN,
+	CAM_ISP_HW_CMD_UPDATE_CSID_RES_DATA,
+	CAM_ISP_HW_CMD_UPDATE_VFE_SRC_RES_DATA,
+	CAM_ISP_HW_CMD_UPDATE_VFE_OUT_RES_DATA,
 	CAM_ISP_HW_CMD_MAX,
 };
 
@@ -161,6 +164,14 @@ enum cam_isp_hw_cmd_type {
  *                                schedule IRQ events related to this resource
  * @irq_handle:                   handle returned on subscribing for IRQ event
  * @rdi_only_ctx:                 resource belong to rdi only context or not
+ * @is_per_port_acquire:          resource was reserved on a sensor group's
+ *                                behalf and has not yet been re-dressed with
+ *                                a context's in_port/callback data. Cleared
+ *                                by the *_UPDATE_*_RES_DATA command.
+ * @linked:                       resource has been claimed by a per-port
+ *                                context out of its group's pool. Cleared
+ *                                only at release, not at stop, so linking is
+ *                                idempotent across a stop/start cycle.
  * @init:                         function pointer to init the HW resource
  * @deinit:                       function pointer to deinit the HW resource
  * @start:                        function pointer to start the HW resource
@@ -181,6 +192,8 @@ struct cam_isp_resource_node {
 	void                          *tasklet_info;
 	int                            irq_handle;
 	int                            rdi_only_ctx;
+	bool                           is_per_port_acquire;
+	bool                           linked;
 
 	int (*init)(struct cam_isp_resource_node *rsrc_node,
 		void *init_args, uint32_t arg_size);

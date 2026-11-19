@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2017-2021, The Linux Foundation. All rights reserved.
- * Copyright (c) 2024 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
 #include <linux/slab.h>
@@ -561,6 +561,46 @@ static int cam_vfe_top_reset(void *device_priv,
 	return 0;
 }
 
+/*
+ * Shared by cam_vfe_top_reserve() and the per-port re-dress
+ * cam_vfe_top_update_res(): neither touches a register, so a group-reserved
+ * node is re-dressed for the claiming context by running this again.
+ */
+static int cam_vfe_top_acquire_resource(
+	struct cam_isp_resource_node        *mux_rsrc,
+	struct cam_vfe_acquire_args         *args)
+{
+	uint32_t res_id = args->vfe_in.res_id;
+	int      rc     = 0;
+
+	if (res_id == CAM_ISP_HW_VFE_IN_CAMIF) {
+		rc = cam_vfe_camif_ver2_acquire_resource(mux_rsrc, args);
+		if (rc)
+			return rc;
+	}
+
+	if (res_id == CAM_ISP_HW_VFE_IN_PDLIB) {
+		rc = cam_vfe_camif_lite_ver2_acquire_resource(mux_rsrc, args);
+		if (rc)
+			return rc;
+	}
+
+	if (res_id >= CAM_ISP_HW_VFE_IN_RDI0 &&
+		res_id <= CAM_ISP_HW_VFE_IN_RDI3) {
+		rc = cam_vfe_rdi_ver2_acquire_resource(mux_rsrc, args);
+		if (rc)
+			return rc;
+	}
+
+	if (res_id == CAM_ISP_HW_VFE_IN_RD) {
+		rc = cam_vfe_fe_ver1_acquire_resource(mux_rsrc, args);
+		if (rc)
+			return rc;
+	}
+
+	return 0;
+}
+
 static int cam_vfe_top_reserve(void *device_priv,
 	void *reserve_args, uint32_t arg_size)
 {
@@ -586,41 +626,10 @@ static int cam_vfe_top_reserve(void *device_priv,
 			top_priv->top_common.mux_rsrc[i].res_state ==
 			CAM_ISP_RESOURCE_STATE_AVAILABLE) {
 
-			if (acquire_args->res_id == CAM_ISP_HW_VFE_IN_CAMIF) {
-				rc = cam_vfe_camif_ver2_acquire_resource(
-					&top_priv->top_common.mux_rsrc[i],
-					args);
-				if (rc)
-					break;
-			}
-
-			if (acquire_args->res_id ==
-				CAM_ISP_HW_VFE_IN_PDLIB) {
-				rc = cam_vfe_camif_lite_ver2_acquire_resource(
-					&top_priv->top_common.mux_rsrc[i],
-					args);
-				if (rc)
-					break;
-			}
-
-			if ((acquire_args->res_id >=
-				CAM_ISP_HW_VFE_IN_RDI0) &&
-				(acquire_args->res_id <=
-				CAM_ISP_HW_VFE_IN_RDI3)) {
-				rc = cam_vfe_rdi_ver2_acquire_resource(
-					&top_priv->top_common.mux_rsrc[i],
-					args);
-				if (rc)
-					break;
-			}
-
-			if (acquire_args->res_id == CAM_ISP_HW_VFE_IN_RD) {
-				rc = cam_vfe_fe_ver1_acquire_resource(
-					&top_priv->top_common.mux_rsrc[i],
-					args);
-				if (rc)
-					break;
-			}
+			rc = cam_vfe_top_acquire_resource(
+				&top_priv->top_common.mux_rsrc[i], args);
+			if (rc)
+				break;
 
 			top_priv->top_common.mux_rsrc[i].cdm_ops =
 				acquire_args->cdm_ops;
@@ -628,6 +637,8 @@ static int cam_vfe_top_reserve(void *device_priv,
 				args->tasklet;
 			top_priv->top_common.mux_rsrc[i].res_state =
 				CAM_ISP_RESOURCE_STATE_RESERVED;
+			top_priv->top_common.mux_rsrc[i].is_per_port_acquire =
+				args->per_port_acquire;
 			acquire_args->rsrc_node =
 				&top_priv->top_common.mux_rsrc[i];
 
@@ -638,6 +649,66 @@ static int cam_vfe_top_reserve(void *device_priv,
 
 	return rc;
 
+}
+
+/*
+ * CAM_ISP_HW_CMD_UPDATE_VFE_SRC_RES_DATA: re-dress a group-reserved VFE_IN
+ * with the claiming context's callbacks and tasklet. Only valid on a node
+ * still flagged is_per_port_acquire, i.e. one nobody else has claimed.
+ */
+static int cam_vfe_top_update_res(
+	struct cam_vfe_top_ver2_priv *top_priv,
+	void *cmd_args, uint32_t arg_size)
+{
+	struct cam_vfe_resource_update          *res_update;
+	struct cam_vfe_acquire_args             *args;
+	struct cam_vfe_hw_vfe_in_acquire_args   *acquire_args;
+	struct cam_isp_resource_node            *mux_rsrc;
+	uint32_t i;
+	int rc = -EINVAL;
+
+	if (!top_priv || !cmd_args) {
+		CAM_ERR(CAM_ISP, "Error! Invalid input arguments");
+		return -EINVAL;
+	}
+
+	res_update = (struct cam_vfe_resource_update *)cmd_args;
+	args = res_update->vfe_acquire;
+	if (!args) {
+		CAM_ERR(CAM_ISP, "Error, no acquire args");
+		return -EINVAL;
+	}
+	acquire_args = &args->vfe_in;
+
+	for (i = 0; i < top_priv->top_common.num_mux; i++) {
+		mux_rsrc = &top_priv->top_common.mux_rsrc[i];
+		if (mux_rsrc->res_id != acquire_args->res_id)
+			continue;
+
+		if (!mux_rsrc->is_per_port_acquire) {
+			CAM_ERR(CAM_ISP,
+				"VFE:%u res_id:%u not available to claim state:%d",
+				mux_rsrc->hw_intf->hw_idx, mux_rsrc->res_id,
+				mux_rsrc->res_state);
+			return -EBUSY;
+		}
+
+		rc = cam_vfe_top_acquire_resource(mux_rsrc, args);
+		if (rc)
+			break;
+
+		mux_rsrc->cdm_ops = acquire_args->cdm_ops;
+		mux_rsrc->tasklet_info = args->tasklet;
+		mux_rsrc->is_per_port_acquire = false;
+		acquire_args->rsrc_node = mux_rsrc;
+
+		CAM_DBG(CAM_ISP, "VFE:%u claimed VFE_IN res_id:%u",
+			mux_rsrc->hw_intf->hw_idx, mux_rsrc->res_id);
+		rc = 0;
+		break;
+	}
+
+	return rc;
 }
 
 static int cam_vfe_top_release(void *device_priv,
@@ -855,6 +926,9 @@ static int cam_vfe_top_process_cmd(void *device_priv, uint32_t cmd_type,
 		break;
 	case CAM_ISP_HW_CMD_BLANKING_UPDATE:
 		rc = cam_vfe_top_blanking_update(cmd_type, cmd_args, arg_size);
+		break;
+	case CAM_ISP_HW_CMD_UPDATE_VFE_SRC_RES_DATA:
+		rc = cam_vfe_top_update_res(top_priv, cmd_args, arg_size);
 		break;
 	default:
 		rc = -EINVAL;
