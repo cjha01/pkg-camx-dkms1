@@ -309,6 +309,11 @@ int32_t cam_csiphy_parse_dt_info(struct platform_device *pdev,
 		return  rc;
 	}
 
+	if (!of_property_read_bool(soc_info->dev->of_node, "aggregator-rx"))
+		csiphy_dev->is_aggregator_rx = false;
+	else
+		csiphy_dev->is_aggregator_rx = true;
+
 	csiphy_dev->is_csiphy_3phase_hw = 0;
 
 	if (of_device_is_compatible(soc_info->dev->of_node,

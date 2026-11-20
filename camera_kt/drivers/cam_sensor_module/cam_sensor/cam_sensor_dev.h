@@ -88,6 +88,7 @@ struct sensor_intf_params {
  * @last_flush_req: Last request to flush
  * @pipeline_delay: Sensor pipeline delay
  * @pwr_ref_cnt : Ref counter for pwr up and pwr down.
+ * @hw_no_ops: To determine whether HW operations need to be disabled
  */
 struct cam_sensor_ctrl_t {
 	char device_name[CAM_CTX_DEV_NAME_MAX_LENGTH];
@@ -120,6 +121,7 @@ struct cam_sensor_ctrl_t {
 	struct kobject sysfs_kobj;
 	bool sysfs_state;
 #endif /*CONFIG_SPECTRA_SENSOR_SYSFS_UTIL*/
+	bool hw_no_ops;
 };
 
 #ifdef CONFIG_SPECTRA_SENSOR_SYSFS_UTIL
