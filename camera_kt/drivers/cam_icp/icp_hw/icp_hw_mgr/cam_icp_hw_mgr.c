@@ -217,6 +217,19 @@ static int cam_icp_get_lower_clk_rate(struct cam_icp_hw_mgr *hw_mgr,
 	return base_clk;
 }
 
+static int cam_icp_get_highest_clk_rate(struct cam_icp_hw_ctx_data *ctx_data)
+{
+	int i;
+
+	for (i = (CAM_MAX_VOTE - 1); i >= 0; i--) {
+		if (ctx_data->clk_info.clk_rate[i])
+			return ctx_data->clk_info.clk_rate[i];
+	}
+
+	CAM_WARN(CAM_ICP, "ctx_id %d: No valid clk rate found", ctx_data->ctx_id);
+	return 0;
+}
+
 static int cam_icp_get_next_clk_rate(struct cam_icp_hw_mgr *hw_mgr,
 	struct cam_icp_hw_ctx_data *ctx_data, uint32_t base_clk)
 {
@@ -1356,7 +1369,7 @@ static bool cam_icp_check_clk_update(struct cam_icp_hw_mgr *hw_mgr,
 	if (!ctx_data->clk_info.rt_flag &&
 		(ctx_data->icp_dev_acquire_info->dev_type !=
 		CAM_ICP_RES_TYPE_BPS))
-		base_clk = ctx_data->clk_info.clk_rate[CAM_MAX_VOTE-1];
+		base_clk = cam_icp_get_highest_clk_rate(ctx_data);
 	else
 		base_clk = cam_icp_mgr_calc_base_clk(clk_info->frame_cycles,
 				clk_info->budget_ns);
