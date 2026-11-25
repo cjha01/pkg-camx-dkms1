@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * Copyright (c) 2017-2021, The Linux Foundation. All rights reserved.
- * Copyright (c) 2024 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
 #ifndef _CAM_IFE_CSID_HW_H_
@@ -564,14 +564,12 @@ struct cam_ife_csid_path_cfg {
  * @evt_type   : Event type from CSID
  * @irq_status : IRQ Status register
  * @hw_idx     : Hw index
- * @priv       : Private data of payload
  */
 struct cam_csid_evt_payload {
 	struct list_head   list;
 	uint32_t           evt_type;
 	uint32_t           irq_status[CAM_IFE_CSID_IRQ_REG_MAX];
 	uint32_t           hw_idx;
-	void              *priv;
 };
 
 /**
