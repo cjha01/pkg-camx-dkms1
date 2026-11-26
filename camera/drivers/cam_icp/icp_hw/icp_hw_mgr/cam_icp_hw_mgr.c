@@ -1306,7 +1306,7 @@ static bool cam_icp_update_bw(struct cam_icp_hw_mgr *hw_mgr,
 	struct cam_icp_clk_bw_request *clk_info,
 	bool busy)
 {
-	int i;
+	int i, bw_multiplier = 1;
 	struct cam_icp_hw_ctx_data *ctx;
 
 	/*
@@ -1359,6 +1359,13 @@ static bool cam_icp_update_bw(struct cam_icp_hw_mgr *hw_mgr,
 				hw_mgr_clk_info->compressed_bw);
 		}
 	}
+
+#ifdef CONFIG_CAM_ICP_BW_MULTIPLIER
+	bw_multiplier = CONFIG_CAM_ICP_BW_MULTIPLIER;
+#endif
+
+	hw_mgr_clk_info->uncompressed_bw *= bw_multiplier;
+	hw_mgr_clk_info->compressed_bw *= bw_multiplier;
 
 	ctx_data->clk_info.bw_included = true;
 
