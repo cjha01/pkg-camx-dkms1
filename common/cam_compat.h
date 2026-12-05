@@ -312,6 +312,19 @@ static inline spinlock_t *dma_fence_spinlock(struct dma_fence *fence)
 }
 #endif
 
+/*
+ * Skip iommu_set_fault_handler() if the domain's cookie slot is already
+ * taken, to avoid tripping its internal WARN_ON.
+ */
+static inline void cam_compat_iommu_set_fault_handler(struct iommu_domain *domain,
+	iommu_fault_handler_t handler, void *token)
+{
+	if (!domain || domain->cookie_type != IOMMU_COOKIE_NONE)
+		return;
+
+	iommu_set_fault_handler(domain, handler, token);
+}
+
 void cam_unreserve_icp_fw(struct cam_fw_alloc_info *icp_fw, size_t fw_length);
 int camera_component_match_add_drivers(struct device *master_dev,
 	struct component_match **match_list);
