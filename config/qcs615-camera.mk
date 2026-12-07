@@ -8,6 +8,7 @@ CONFIG_SPECTRA_SENSOR := y
 CONFIG_SPECTRA_SENSOR_SYSFS_UTIL := y
 CONFIG_ENABLE_US_API := y
 CONFIG_QCS615 := y
+CONFIG_CAM_ICP_BW_MULTIPLIER := y
 
 # Flags to pass into C preprocessor
 ccflags-y += -DCONFIG_SPECTRA_ISP=1
@@ -17,6 +18,7 @@ ccflags-y += -DCONFIG_SPECTRA_LRME=1
 ccflags-y += -DCONFIG_SPECTRA_SENSOR=1
 ccflags-y += -DCONFIG_SPECTRA_SENSOR_SYSFS_UTIL=1
 ccflags-y += -DCONFIG_QCS615=1
+ccflags-y += -DCONFIG_CAM_ICP_BW_MULTIPLIER=2
 
 # External Dependencies
 ifeq ($(CONFIG_QCOM_VA_MINIDUMP), y)

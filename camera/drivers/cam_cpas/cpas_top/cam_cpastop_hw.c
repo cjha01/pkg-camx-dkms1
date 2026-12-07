@@ -289,7 +289,7 @@ static const uint32_t cam_cpas_hw_version_map
 	{
 		CAM_CPAS_TITAN_696_V100,
 		0,
-		0,
+		CAM_CPAS_TITAN_696_V110,
 		0,
 		0,
 		0,
@@ -1598,6 +1598,7 @@ static int cam_cpastop_init_hw_version(struct cam_hw_info *cpas_hw,
 		cpas_info = &cam695_cpas110_cpas_info;
 		break;
 	case CAM_CPAS_TITAN_696_V100:
+	case CAM_CPAS_TITAN_696_V110:
 		alloc_camnoc_info[CAM_CAMNOC_HW_COMBINED] = &cam696_cpas100_camnoc_info;
 		cpas_info = &cam696_cpas100_cpas_info;
 		break;

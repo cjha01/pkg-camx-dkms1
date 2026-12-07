@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2017-2021, The Linux Foundation. All rights reserved.
- * Copyright (c) 2023-2025, Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
 #include <media/cam_defs.h>
@@ -12,6 +12,7 @@
 #include "cam_isp_packet_parser.h"
 #include "cam_debug_util.h"
 #include "cam_isp_hw_mgr_intf.h"
+#include "cam_ife_hw_mgr.h"
 
 int cam_isp_add_change_base(
 	struct cam_hw_prepare_update_args      *prepare,
@@ -471,6 +472,50 @@ int cam_isp_add_command_buffers(
 	return rc;
 }
 
+static int cam_isp_get_outport_res_id(
+	void                               *priv,
+	struct cam_hw_prepare_update_args  *prepare,
+	struct cam_buf_io_cfg              *io_cfg,
+	uint32_t                           *res_type,
+	uint32_t                           *res_id)
+{
+	int         rc = 0;
+	int32_t     out_port;
+	struct cam_isp_prepare_hw_update_data *prepare_hw_data = NULL;
+
+	prepare_hw_data = (struct cam_isp_prepare_hw_update_data  *)
+			prepare->priv;
+
+	if (cam_ife_hw_mgr_is_virtual_rdi_out_res(io_cfg->resource_type) &&
+		prepare_hw_data->per_port_enable) {
+		if (prepare_hw_data->virtual_rdi_mapping_cb) {
+			out_port = prepare_hw_data->virtual_rdi_mapping_cb(priv,
+				io_cfg->resource_type, true);
+
+			if (out_port < 0) {
+				CAM_ERR(CAM_ISP,
+					"Failed to get virtual rdi port mapping for out_res: %d req:%d",
+					io_cfg->resource_type, prepare->packet->header.request_id);
+				return -EINVAL;
+			}
+			*res_id = out_port & 0xFF;
+			*res_type = out_port;
+		} else {
+			CAM_ERR(CAM_ISP,
+				"invalid params: no virtual rdi mapping cb for out_res: %d req:%d",
+				io_cfg->resource_type, prepare->packet->header.request_id);
+			return -EINVAL;
+		}
+	} else {
+		*res_id = io_cfg->resource_type & 0xFF;
+		*res_type = io_cfg->resource_type;
+	}
+	CAM_DBG(CAM_ISP,
+		"out_res_type: %d req:%d res_id:%d",
+		*res_type, prepare->packet->header.request_id, *res_id);
+	return rc;
+}
+
 int cam_isp_add_io_buffers(
 	int                                   iommu_hdl,
 	int                                   sec_iommu_hdl,
@@ -497,6 +542,7 @@ int cam_isp_add_io_buffers(
 	uint32_t                            kmd_buf_remain_size;
 	uint32_t                            i, j, num_out_buf, num_in_buf;
 	uint32_t                            res_id_out, res_id_in, plane_id;
+	uint32_t                            res_type_out = 0;
 	uint32_t                            io_cfg_used_bytes, num_ent;
 	uint32_t                           *image_buf_addr;
 	uint32_t                           *image_buf_offset;
@@ -534,7 +580,11 @@ int cam_isp_add_io_buffers(
 		CAM_DBG(CAM_ISP, "format: %d", io_cfg[i].format);
 
 		if (io_cfg[i].direction == CAM_BUF_OUTPUT) {
-			res_id_out = io_cfg[i].resource_type & 0xFF;
+			rc = cam_isp_get_outport_res_id(prepare->ctxt_to_hw_map,
+				prepare, &io_cfg[i], &res_type_out, &res_id_out);
+			if (rc)
+				return rc;
+
 			if (res_id_out >= size_isp_out) {
 				CAM_ERR(CAM_ISP, "invalid out restype:%x",
 					io_cfg[i].resource_type);
@@ -550,7 +600,7 @@ int cam_isp_add_io_buffers(
 				if (num_out_buf <
 					prepare->max_out_map_entries) {
 					out_map_entries->resource_handle =
-						io_cfg[i].resource_type;
+						res_type_out;
 					out_map_entries->sync_id =
 						io_cfg[i].fence;
 					num_out_buf++;
@@ -619,7 +669,14 @@ int cam_isp_add_io_buffers(
 				continue;
 
 			res = hw_mgr_res->hw_res[j];
-			if (res->res_id != io_cfg[i].resource_type) {
+			if (io_cfg[i].direction == CAM_BUF_OUTPUT) {
+				if (res->res_id != res_type_out) {
+					CAM_ERR(CAM_ISP,
+						"wm err res id:%d io res id:%d",
+						res->res_id, res_type_out);
+					return -EINVAL;
+				}
+			} else if (res->res_id != io_cfg[i].resource_type) {
 				CAM_ERR(CAM_ISP,
 					"wm err res id:%d io res id:%d",
 					res->res_id, io_cfg[i].resource_type);

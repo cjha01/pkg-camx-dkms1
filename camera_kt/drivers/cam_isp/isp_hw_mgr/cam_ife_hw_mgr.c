@@ -20,6 +20,7 @@
 #include "cam_vfe_hw_intf.h"
 #include "cam_isp_packet_parser.h"
 #include "cam_ife_hw_mgr.h"
+#include "cam_ife_hw_mgr_addons.h"
 #include "cam_cdm_intf_api.h"
 #include "cam_packet_util.h"
 #include "cam_debug_util.h"
@@ -37,10 +38,6 @@
 #define CAM_ISP_GENERIC_BLOB_TYPE_MAX               \
 	(CAM_ISP_GENERIC_BLOB_TYPE_CSID_QCFA_CONFIG + 1)
 
-#define ACQUIRED_HW_PATH_SIZE       16
-#define BITS_PER_RDI_CHANNEL        2
-#define ACQUIRED_IFE_RES_SHIFT(path) (ACQUIRED_HW_PATH_SIZE + (path) * BITS_PER_RDI_CHANNEL)
-
 static uint32_t blob_type_hw_cmd_map[CAM_ISP_GENERIC_BLOB_TYPE_MAX] = {
 	CAM_ISP_HW_CMD_GET_HFR_UPDATE,
 	CAM_ISP_HW_CMD_CLOCK_UPDATE,
@@ -55,14 +52,12 @@ static uint32_t blob_type_hw_cmd_map[CAM_ISP_GENERIC_BLOB_TYPE_MAX] = {
 	CAM_ISP_HW_CMD_BLANKING_UPDATE,
 };
 
-static struct cam_ife_hw_mgr g_ife_hw_mgr;
+struct cam_ife_hw_mgr g_ife_hw_mgr;
+struct cam_ife_hw_mgr_sensor_grp_cfg g_ife_sns_grp_cfg;
+DEFINE_MUTEX(g_ife_sns_grp_cfg_lock);
 
-static uint32_t max_ife_out_res;
-
-static int cam_ife_hw_mgr_event_handler(
-	void                                *priv,
-	uint32_t                             evt_id,
-	void                                *evt_info);
+/* also sizes a sensor group's res_list_ife_out - see cam_ife_hw_mgr_addons.c */
+uint32_t max_ife_out_res;
 
 static int cam_ife_mgr_regspace_data_cb(uint32_t reg_base_type,
 	void *hw_mgr_ctx, struct cam_hw_soc_info **soc_info_ptr,
@@ -314,7 +309,24 @@ static int cam_ife_mgr_get_hw_caps(void *hw_mgr_priv,
 	return rc;
 }
 
-static int cam_ife_hw_mgr_is_rdi_res(uint32_t res_id)
+/*
+ * Gate translation sites on this, not on per_port_en: per_port_en comes from a
+ * registry lookup, so a per-port context can still carry physical out ports.
+ */
+bool cam_ife_hw_mgr_is_virtual_rdi_out_res(uint32_t res_id)
+{
+	switch (res_id) {
+	case CAM_ISP_IFE_OUT_RES_VIRTUAL_RDI0:
+	case CAM_ISP_IFE_OUT_RES_VIRTUAL_RDI1:
+	case CAM_ISP_IFE_OUT_RES_VIRTUAL_RDI2:
+	case CAM_ISP_IFE_OUT_RES_VIRTUAL_RDI3:
+		return true;
+	default:
+		return false;
+	}
+}
+
+int cam_ife_hw_mgr_is_rdi_res(uint32_t res_id)
 {
 	int rc = 0;
 
@@ -323,6 +335,10 @@ static int cam_ife_hw_mgr_is_rdi_res(uint32_t res_id)
 	case CAM_ISP_IFE_OUT_RES_RDI_1:
 	case CAM_ISP_IFE_OUT_RES_RDI_2:
 	case CAM_ISP_IFE_OUT_RES_RDI_3:
+	case CAM_ISP_IFE_OUT_RES_VIRTUAL_RDI0:
+	case CAM_ISP_IFE_OUT_RES_VIRTUAL_RDI1:
+	case CAM_ISP_IFE_OUT_RES_VIRTUAL_RDI2:
+	case CAM_ISP_IFE_OUT_RES_VIRTUAL_RDI3:
 		rc = 1;
 		break;
 	default:
@@ -643,7 +659,13 @@ deinit:
 	return rc;
 }
 
-static int cam_ife_hw_mgr_put_res(
+bool cam_ife_hw_mgr_is_csid_rdi_path(uint32_t res_id)
+{
+	return (res_id >= CAM_IFE_PIX_PATH_RES_RDI_0 &&
+		res_id <= CAM_IFE_PIX_PATH_RES_RDI_3);
+}
+
+int cam_ife_hw_mgr_put_res(
 	struct list_head                *src_list,
 	struct cam_isp_hw_mgr_res      **res)
 {
@@ -657,7 +679,7 @@ static int cam_ife_hw_mgr_put_res(
 	return rc;
 }
 
-static int cam_ife_hw_mgr_get_res(
+int cam_ife_hw_mgr_get_res(
 	struct list_head                *src_list,
 	struct cam_isp_hw_mgr_res      **res)
 {
@@ -677,7 +699,7 @@ static int cam_ife_hw_mgr_get_res(
 	return rc;
 }
 
-static int cam_ife_hw_mgr_free_hw_res(
+int cam_ife_hw_mgr_free_hw_res(
 	struct cam_isp_hw_mgr_res   *isp_hw_res)
 {
 	int rc = 0;
@@ -1095,6 +1117,76 @@ static int cam_ife_hw_mgr_release_hw_for_ctx(
 	struct cam_isp_hw_mgr_res        *hw_mgr_res;
 	struct cam_isp_hw_mgr_res        *hw_mgr_res_temp;
 
+	if (ife_ctx->per_port_en) {
+		struct cam_ife_hw_mgr_stream_grp_config *grp_cfg;
+
+		mutex_lock(&g_ife_sns_grp_cfg_lock);
+		grp_cfg = (ife_ctx->per_port_grp_index < CAM_IFE_SENSOR_GROUP_MAX) ?
+			g_ife_sns_grp_cfg.grp_cfg[ife_ctx->per_port_grp_index] : NULL;
+		if (!grp_cfg) {
+			/* Group already gone: unclaim without its lock */
+			mutex_unlock(&g_ife_sns_grp_cfg_lock);
+			CAM_WARN(CAM_ISP,
+				"ctx:%d per-port grp:%u registry slot already gone at release",
+				ife_ctx->ctx_index, ife_ctx->per_port_grp_index);
+			cam_ife_hw_mgr_unlink_hw_res(ife_ctx);
+			goto release_leaf_res;
+		}
+		/*
+		 * A context release only unclaims; the nodes belong to the
+		 * group and may be streaming for a sibling. Lock order is
+		 * registry lock then group lock.
+		 */
+		mutex_lock(&grp_cfg->lock);
+		cam_ife_hw_mgr_unlink_hw_res(ife_ctx);
+		mutex_unlock(&grp_cfg->lock);
+
+		if (ife_ctx->per_port_hw_ctx_taken) {
+			if (grp_cfg->hw_ctx_cnt > 0)
+				grp_cfg->hw_ctx_cnt--;
+			ife_ctx->per_port_hw_ctx_taken = false;
+		} else {
+			CAM_DBG(CAM_ISP,
+				"grp_cfg[%u] ctx:%d hw_ctx_cnt reference never taken",
+				ife_ctx->per_port_grp_index, ife_ctx->ctx_index);
+		}
+		if (grp_cfg->acquire_cnt > 0)
+			grp_cfg->acquire_cnt--;
+		CAM_DBG(CAM_ISP,
+			"grp_cfg[%u] released: acquire_cnt=%u hw_ctx_cnt=%u",
+			ife_ctx->per_port_grp_index, grp_cfg->acquire_cnt,
+			grp_cfg->hw_ctx_cnt);
+		/*
+		 * Reset the vc/dt cursor: without it the next acquire finds
+		 * the table exhausted and fails with "no valid vc-dt".
+		 */
+		if (grp_cfg->acquire_cnt == 0) {
+			uint32_t s;
+
+			for (s = 0; s < grp_cfg->stream_cfg_cnt; s++)
+				grp_cfg->stream_cfg[s].rdi_vc_dt_updated = 0;
+			CAM_DBG(CAM_ISP,
+				"grp_cfg[%u] acquire_cnt=0: reset rdi_vc_dt_updated cursor for %u stream_cfg entries",
+				ife_ctx->per_port_grp_index, grp_cfg->stream_cfg_cnt);
+		}
+		/*
+		 * Both counters are tested: acquire_cnt > 0 with
+		 * hw_ctx_cnt == 0 is a context that bound but never finished
+		 * acquiring. grp_cfg is freed here.
+		 */
+		if (!grp_cfg->hw_ctx_cnt && !grp_cfg->acquire_cnt) {
+			CAM_DBG(CAM_ISP,
+				"grp_cfg[%u] last context released, clearing registry slot",
+				ife_ctx->per_port_grp_index);
+			cam_ife_mgr_clear_sensor_stream_cfg_grp(
+				ife_ctx->per_port_grp_index);
+			grp_cfg = NULL;
+		}
+		mutex_unlock(&g_ife_sns_grp_cfg_lock);
+	}
+
+release_leaf_res:
+
 	/* ife leaf resource */
 	for (i = 0; i < max_ife_out_res; i++)
 		cam_ife_hw_mgr_free_hw_res(&ife_ctx->res_list_ife_out[i]);
@@ -1258,14 +1350,24 @@ static int cam_ife_mgr_process_base_info(
 static int cam_ife_hw_mgr_acquire_res_ife_out_rdi(
 	struct cam_ife_hw_mgr_ctx       *ife_ctx,
 	struct cam_isp_hw_mgr_res       *ife_src_res,
-	struct cam_isp_in_port_generic_info     *in_port)
+	struct cam_isp_in_port_generic_info     *in_port,
+	struct cam_ife_hw_mgr_stream_grp_config *grp_cfg)
 {
 	int rc = -EINVAL;
-	struct cam_vfe_acquire_args               vfe_acquire;
+	struct cam_vfe_acquire_args               vfe_acquire = {0};
 	struct cam_isp_out_port_generic_info     *out_port = NULL;
 	struct cam_isp_hw_mgr_res                *ife_out_res;
 	struct cam_hw_intf                       *hw_intf;
-	uint32_t  i, vfe_out_res_id, vfe_in_res_id;
+	struct cam_isp_hw_mgr_res                *ife_out_res_arr;
+	struct cam_isp_out_port_generic_info      grp_out_port;
+	bool      per_port_acquire;
+	uint32_t  i, num_out_res, vfe_out_res_id, vfe_in_res_id;
+
+	per_port_acquire = (grp_cfg != NULL);
+	ife_out_res_arr = per_port_acquire ? grp_cfg->res_list_ife_out :
+		ife_ctx->res_list_ife_out;
+	vfe_acquire.per_port_acquire = per_port_acquire;
+	num_out_res = per_port_acquire ? 1 : in_port->num_out_res;
 
 	/* take left resource */
 	vfe_in_res_id = ife_src_res->hw_res[0]->res_id;
@@ -1293,21 +1395,50 @@ static int cam_ife_hw_mgr_acquire_res_ife_out_rdi(
 	vfe_acquire.rsrc_type = CAM_ISP_RESOURCE_VFE_OUT;
 	vfe_acquire.tasklet = ife_ctx->common.tasklet_info;
 
-	ife_out_res = &ife_ctx->res_list_ife_out[vfe_out_res_id & 0xFF];
-	for (i = 0; i < in_port->num_out_res; i++) {
+	ife_out_res = &ife_out_res_arr[vfe_out_res_id & 0xFF];
+	for (i = 0; i < num_out_res; i++) {
+		int resolved_res_type;
+
 		out_port = &in_port->data[i];
 
 		CAM_DBG(CAM_ISP, "i = %d, vfe_out_res_id = %d, out_port: %d",
 			i, vfe_out_res_id, out_port->res_type);
 
-		if (out_port->reserved)
-			continue;
-		if ((vfe_out_res_id != out_port->res_type) &&
-		    (out_port->res_type < CAM_ISP_IFE_OUT_RES_RDI_0 ||
-		     out_port->res_type > CAM_ISP_IFE_OUT_RES_RDI_3))
-			continue;
+		if (per_port_acquire) {
+			/*
+			 * in_port->data[0] is only a geometry template here.
+			 * Work on a copy, not the caller's out port: the
+			 * acquiring context still claims this node afterwards
+			 * and every claim re-dresses it.
+			 */
+			grp_out_port = *out_port;
+			grp_out_port.res_type = vfe_out_res_id;
+			out_port = &grp_out_port;
+		} else {
+			if (out_port->reserved)
+				continue;
 
-		out_port->res_type = vfe_out_res_id;
+			resolved_res_type = out_port->res_type;
+			if (cam_ife_hw_mgr_is_virtual_rdi_out_res(
+				out_port->res_type)) {
+				resolved_res_type =
+					cam_ife_hw_mgr_get_virtual_mapping_out_port(
+						ife_ctx, out_port->res_type, true);
+				if (resolved_res_type < 0) {
+					CAM_ERR(CAM_ISP,
+						"Failed to resolve virtual rdi out_port:0x%x",
+						out_port->res_type);
+					continue;
+				}
+			}
+
+			if ((vfe_out_res_id != resolved_res_type) &&
+			    (resolved_res_type < CAM_ISP_IFE_OUT_RES_RDI_0 ||
+			     resolved_res_type > CAM_ISP_IFE_OUT_RES_RDI_3))
+				continue;
+
+			out_port->res_type = vfe_out_res_id;
+		}
 
 		vfe_acquire.vfe_out.cdm_ops = ife_ctx->cdm_ops;
 		vfe_acquire.priv = ife_ctx;
@@ -1328,14 +1459,15 @@ static int cam_ife_hw_mgr_acquire_res_ife_out_rdi(
 			goto err;
 		}
 
-		out_port->reserved = 1;
+		if (!per_port_acquire)
+			out_port->reserved = 1;
 		break;
 	}
 
-	if (i == in_port->num_out_res) {
+	if (i == num_out_res) {
 		CAM_ERR(CAM_ISP,
 			"Cannot acquire out resource, i=%d, num_out_res=%d",
-			i, in_port->num_out_res);
+			i, num_out_res);
 		goto err;
 	}
 
@@ -1343,7 +1475,16 @@ static int cam_ife_hw_mgr_acquire_res_ife_out_rdi(
 	ife_out_res->is_dual_isp = 0;
 	ife_out_res->res_id = vfe_out_res_id;
 	ife_out_res->res_type = CAM_ISP_RESOURCE_VFE_OUT;
-	ife_src_res->num_children++;
+
+	if (per_port_acquire) {
+		/* group-owned and unclaimed until a context links to it */
+		ife_out_res->hw_res[0]->linked = false;
+		CAM_DBG(CAM_ISP, "ctx:%u grp:%u reserved VFE:%u out:0x%x",
+			ife_ctx->ctx_index, ife_ctx->per_port_grp_index,
+			ife_out_res->hw_res[0]->hw_intf->hw_idx, vfe_out_res_id);
+	} else {
+		ife_src_res->num_children++;
+	}
 
 	return 0;
 err:
@@ -1354,14 +1495,26 @@ static int cam_ife_hw_mgr_acquire_res_ife_out_pixel(
 	struct cam_ife_hw_mgr_ctx           *ife_ctx,
 	struct cam_isp_hw_mgr_res           *ife_src_res,
 	struct cam_isp_in_port_generic_info *in_port,
-	bool                                 acquire_lcr)
+	bool                                 acquire_lcr,
+	struct cam_ife_hw_mgr_stream_grp_config *grp_cfg)
 {
 	int rc = -1;
 	uint32_t  i, j, k;
-	struct cam_vfe_acquire_args               vfe_acquire;
+	struct cam_vfe_acquire_args               vfe_acquire = {0};
 	struct cam_isp_out_port_generic_info     *out_port;
 	struct cam_isp_hw_mgr_res                *ife_out_res;
 	struct cam_hw_intf                       *hw_intf;
+	struct cam_isp_hw_mgr_res                *ife_out_res_arr;
+
+	/* Per-port covers RDI only: refuse rather than half-reserve */
+	if (grp_cfg) {
+		CAM_ERR(CAM_ISP,
+			"ctx:%u grp:%u pixel out ports are not supported for per port acquire",
+			ife_ctx->ctx_index, ife_ctx->per_port_grp_index);
+		return -EINVAL;
+	}
+
+	ife_out_res_arr = ife_ctx->res_list_ife_out;
 
 	for (i = 0; i < in_port->num_out_res; i++) {
 		out_port = &in_port->data[i];
@@ -1389,7 +1542,7 @@ static int cam_ife_hw_mgr_acquire_res_ife_out_pixel(
 
 		CAM_DBG(CAM_ISP, "res_type 0x%x", out_port->res_type);
 
-		ife_out_res = &ife_ctx->res_list_ife_out[k];
+		ife_out_res = &ife_out_res_arr[k];
 		ife_out_res->is_dual_isp = in_port->usage_type;
 
 		vfe_acquire.rsrc_type = CAM_ISP_RESOURCE_VFE_OUT;
@@ -1457,14 +1610,19 @@ err:
 	return rc;
 }
 
-static int cam_ife_hw_mgr_acquire_res_ife_out(
+int cam_ife_hw_mgr_acquire_res_ife_out(
 	struct cam_ife_hw_mgr_ctx *ife_ctx,
-	struct cam_isp_in_port_generic_info *in_port)
+	struct cam_isp_in_port_generic_info *in_port,
+	struct cam_ife_hw_mgr_stream_grp_config *grp_cfg)
 {
 	int rc = -EINVAL;
 	struct cam_isp_hw_mgr_res       *ife_src_res;
+	struct list_head                *ife_src_res_list_head;
 
-	list_for_each_entry(ife_src_res, &ife_ctx->res_list_ife_src, list) {
+	ife_src_res_list_head = grp_cfg ? &grp_cfg->res_ife_src_list :
+		&ife_ctx->res_list_ife_src;
+
+	list_for_each_entry(ife_src_res, ife_src_res_list_head, list) {
 		if (ife_src_res->num_children)
 			continue;
 
@@ -1473,18 +1631,18 @@ static int cam_ife_hw_mgr_acquire_res_ife_out(
 		case CAM_ISP_HW_VFE_IN_PDLIB:
 		case CAM_ISP_HW_VFE_IN_RD:
 			rc = cam_ife_hw_mgr_acquire_res_ife_out_pixel(ife_ctx,
-				ife_src_res, in_port, false);
+				ife_src_res, in_port, false, grp_cfg);
 			break;
 		case CAM_ISP_HW_VFE_IN_LCR:
 			rc = cam_ife_hw_mgr_acquire_res_ife_out_pixel(ife_ctx,
-				ife_src_res, in_port, true);
+				ife_src_res, in_port, true, grp_cfg);
 			break;
 		case CAM_ISP_HW_VFE_IN_RDI0:
 		case CAM_ISP_HW_VFE_IN_RDI1:
 		case CAM_ISP_HW_VFE_IN_RDI2:
 		case CAM_ISP_HW_VFE_IN_RDI3:
 			rc = cam_ife_hw_mgr_acquire_res_ife_out_rdi(ife_ctx,
-				ife_src_res, in_port);
+				ife_src_res, in_port, grp_cfg);
 			break;
 		default:
 			CAM_ERR(CAM_ISP, "Unknown IFE SRC resource: %d",
@@ -1501,7 +1659,7 @@ err:
 	return rc;
 }
 
-static int cam_convert_hw_idx_to_ife_hw_num(int hw_idx)
+int cam_convert_hw_idx_to_ife_hw_num(int hw_idx)
 {
 	uint32_t hw_version, rc = 0;
 
@@ -1579,7 +1737,7 @@ static int cam_convert_rdi_out_res_id_to_src(int res_id)
 	return CAM_ISP_HW_VFE_IN_MAX;
 }
 
-static int cam_convert_res_id_to_hw_path(int res_id)
+int cam_convert_res_id_to_hw_path(int res_id)
 {
 	if (res_id == CAM_ISP_HW_VFE_IN_LCR)
 		return CAM_ISP_LCR_PATH;
@@ -1598,36 +1756,53 @@ static int cam_convert_res_id_to_hw_path(int res_id)
 	return 0;
 }
 
-static int cam_ife_hw_mgr_acquire_res_ife_src(
+int cam_ife_hw_mgr_acquire_res_ife_src(
 	struct cam_ife_hw_mgr_ctx *ife_ctx,
 	struct cam_isp_in_port_generic_info *in_port,
 	bool acquire_lcr, uint32_t *acquired_hw_id,
-	uint32_t *acquired_hw_path)
+	uint32_t *acquired_hw_path,
+	struct cam_ife_hw_mgr_stream_grp_config *grp_cfg)
 {
 	int rc                = -1;
 	int i;
 	struct cam_isp_hw_mgr_res                  *csid_res;
 	struct cam_isp_hw_mgr_res                  *ife_src_res;
-	struct cam_vfe_acquire_args                 vfe_acquire;
+	struct cam_vfe_acquire_args                 vfe_acquire = {0};
 	struct cam_hw_intf                         *hw_intf;
 	struct cam_ife_hw_mgr                      *ife_hw_mgr;
+	struct list_head                           *csid_res_list_head;
+	struct list_head                           *free_res_list_head;
+	struct list_head                           *ife_src_res_list_head;
+	bool                                        per_port_acquire;
 
 	ife_hw_mgr = ife_ctx->hw_mgr;
 
-	list_for_each_entry(csid_res, &ife_ctx->res_list_ife_csid, list) {
-		if (csid_res->num_children && !acquire_lcr)
+	per_port_acquire = (grp_cfg != NULL);
+	if (per_port_acquire) {
+		csid_res_list_head    = &grp_cfg->res_ife_csid_list;
+		free_res_list_head    = &grp_cfg->free_res_list;
+		ife_src_res_list_head = &grp_cfg->res_ife_src_list;
+	} else {
+		csid_res_list_head    = &ife_ctx->res_list_ife_csid;
+		free_res_list_head    = &ife_ctx->free_res_list;
+		ife_src_res_list_head = &ife_ctx->res_list_ife_src;
+	}
+	vfe_acquire.per_port_acquire = per_port_acquire;
+
+	list_for_each_entry(csid_res, csid_res_list_head, list) {
+		if (!per_port_acquire && csid_res->num_children && !acquire_lcr)
 			continue;
 
 		if (acquire_lcr && csid_res->res_id != CAM_IFE_PIX_PATH_RES_IPP)
 			continue;
 
-		rc = cam_ife_hw_mgr_get_res(&ife_ctx->free_res_list,
+		rc = cam_ife_hw_mgr_get_res(free_res_list_head,
 			&ife_src_res);
 		if (rc) {
 			CAM_ERR(CAM_ISP, "No more free hw mgr resource");
 			goto err;
 		}
-		cam_ife_hw_mgr_put_res(&ife_ctx->res_list_ife_src,
+		cam_ife_hw_mgr_put_res(ife_src_res_list_head,
 			&ife_src_res);
 
 		vfe_acquire.rsrc_type = CAM_ISP_RESOURCE_VFE_IN;
@@ -1721,17 +1896,24 @@ static int cam_ife_hw_mgr_acquire_res_ife_src(
 			}
 			ife_src_res->hw_res[i] = vfe_acquire.vfe_in.rsrc_node;
 
-			*acquired_hw_id |=
-				cam_convert_hw_idx_to_ife_hw_num(
-				hw_intf->hw_idx);
+			if (per_port_acquire) {
+				/* acquired_hw_id/path are filled on link */
+				ife_src_res->hw_res[i]->linked = false;
+			} else {
+				*acquired_hw_id |=
+					cam_convert_hw_idx_to_ife_hw_num(
+					hw_intf->hw_idx);
 
-			if (i >= CAM_MAX_HW_SPLIT) {
-				CAM_ERR(CAM_ISP, "HW split is invalid: %d", i);
-				return -EINVAL;
+				if (i >= CAM_MAX_HW_SPLIT) {
+					CAM_ERR(CAM_ISP,
+						"HW split is invalid: %d", i);
+					return -EINVAL;
+				}
+
+				acquired_hw_path[i] |=
+					cam_convert_res_id_to_hw_path(
+					ife_src_res->hw_res[i]->res_id);
 			}
-
-			acquired_hw_path[i] |= cam_convert_res_id_to_hw_path(
-				ife_src_res->hw_res[i]->res_id);
 
 			CAM_DBG(CAM_ISP,
 				"acquire success IFE:%d res type :0x%x res id:0x%x",
@@ -1740,7 +1922,8 @@ static int cam_ife_hw_mgr_acquire_res_ife_src(
 				ife_src_res->hw_res[i]->res_id);
 
 		}
-		csid_res->num_children++;
+		if (!per_port_acquire)
+			csid_res->num_children++;
 	}
 
 	return 0;
@@ -1783,7 +1966,6 @@ static int cam_ife_hw_mgr_acquire_csid_hw(
 				rdis[tries++] = i;
 		}
 	}
-	tries = 0;
 
 	CAM_DBG(CAM_ISP, "Acquire CSID HW lower_idx: %d", is_start_lower_idx);
 	if (is_start_lower_idx) {
@@ -1806,6 +1988,12 @@ static int cam_ife_hw_mgr_acquire_csid_hw(
 		if (!ife_hw_mgr->csid_devices[i])
 			continue;
 
+		/*
+		 * Restart the RDI walk on every CSID: the previous one may
+		 * have exhausted rdis[] without this one being full, and
+		 * CSIDs differ in num_rdis (3 vs 4 on lite).
+		 */
+		tries = 0;
 		try_again = true;
 		while (try_again) {
 			try_again = false;
@@ -1816,7 +2004,12 @@ static int cam_ife_hw_mgr_acquire_csid_hw(
 				csid_acquire,
 				sizeof(struct
 					cam_csid_hw_reserve_resource_args));
-				if (rc == -EAGAIN && is_rdi && dynamic_rdi_alloc &&
+				/*
+				 * cid_reserve() reports a busy RDI as -EAGAIN,
+				 * path_reserve() as -EINVAL; both mean "next".
+				 */
+				if ((rc == -EAGAIN || rc == -EINVAL) && is_rdi &&
+				dynamic_rdi_alloc &&
 				(tries < CAM_IFE_CSID_RDI_MAX-1)) {
 					try_again = true;
 					tries++;
@@ -1829,7 +2022,7 @@ static int cam_ife_hw_mgr_acquire_csid_hw(
 }
 
 static int cam_ife_mgr_attempt_reuse_cid_res(
-	struct cam_ife_hw_mgr_ctx          *ife_ctx,
+	struct list_head                   *cid_res_list_head,
 	struct cam_isp_hw_mgr_res          *cid_res_temp,
 	struct cam_csid_hw_reserve_resource_args  *csid_acquire,
 	uint32_t *acquired_cnt,
@@ -1864,7 +2057,7 @@ static int cam_ife_mgr_attempt_reuse_cid_res(
 		}
 	}
 
-	list_for_each_entry(cid_res_iterator, &ife_ctx->res_list_ife_cid,
+	list_for_each_entry(cid_res_iterator, cid_res_list_head,
 		list) {
 
 		tries = 0;
@@ -1895,7 +2088,8 @@ static int cam_ife_mgr_attempt_reuse_cid_res(
 				rc = hw_intf->hw_ops.reserve(hw_intf->hw_priv,
 					csid_acquire, sizeof(*csid_acquire));
 
-				if (rc == -EAGAIN && is_rdi &&
+				/* Busy RDI: -EAGAIN or -EINVAL, both mean "next" */
+				if ((rc == -EAGAIN || rc == -EINVAL) && is_rdi &&
 					dynamic_rdi_alloc &&
 					(tries < CAM_IFE_CSID_RDI_MAX-1)) {
 					try_again = true;
@@ -1935,11 +2129,17 @@ static int cam_ife_mgr_attempt_reuse_cid_res(
 	return -EBUSY;
 }
 
+/*
+ * On this CSID generation a CID *is* the vc/dt binding, so @vc_dt_res must
+ * agree with the PATH referencing it. NULL falls back to in_port->vc[0]/dt[0].
+ */
 static int cam_ife_mgr_acquire_cid_res(
 	struct cam_ife_hw_mgr_ctx          *ife_ctx,
 	struct cam_isp_in_port_generic_info *in_port,
 	struct cam_isp_hw_mgr_res         **cid_res,
-	enum cam_ife_pix_path_res_id        *path_res_id)
+	enum cam_ife_pix_path_res_id        *path_res_id,
+	struct cam_ife_hw_mgr_stream_grp_config *grp_cfg,
+	struct cam_isp_hw_mgr_res           *vc_dt_res)
 {
 	int rc = -1;
 	int j;
@@ -1950,11 +2150,21 @@ static int cam_ife_mgr_acquire_cid_res(
 	uint32_t acquired_cnt = 0;
 	struct cam_isp_out_port_generic_info *out_port = NULL;
 	struct cam_ife_hw_mgr_ctx *ife_ctx_iterator;
+	struct list_head                    *free_res_list_head;
+	struct list_head                    *cid_res_list_head;
 
 	ife_hw_mgr = ife_ctx->hw_mgr;
 	*cid_res = NULL;
 
-	rc = cam_ife_hw_mgr_get_res(&ife_ctx->free_res_list, cid_res);
+	if (grp_cfg) {
+		free_res_list_head = &grp_cfg->free_res_list;
+		cid_res_list_head  = &grp_cfg->res_ife_cid_list;
+	} else {
+		free_res_list_head = &ife_ctx->free_res_list;
+		cid_res_list_head  = &ife_ctx->res_list_ife_cid;
+	}
+
+	rc = cam_ife_hw_mgr_get_res(free_res_list_head, cid_res);
 	if (rc) {
 		CAM_ERR(CAM_ISP, "No more free hw mgr resource");
 		goto end;
@@ -1973,6 +2183,19 @@ static int cam_ife_mgr_acquire_cid_res(
 
 	csid_acquire.res_id =  *path_res_id;
 
+	if (ife_ctx->per_port_en) {
+		csid_acquire.per_port_acquire = true;
+		csid_acquire.per_port_grp_index = ife_ctx->per_port_grp_index;
+		if (vc_dt_res) {
+			csid_acquire.vc            = vc_dt_res->per_port.vc;
+			csid_acquire.dt            = vc_dt_res->per_port.dt;
+			csid_acquire.decode_format = vc_dt_res->per_port.decode_format;
+		} else if (in_port->num_valid_vc_dt) {
+			csid_acquire.vc = in_port->vc[0];
+			csid_acquire.dt = in_port->dt[0];
+		}
+	}
+
 	if (in_port->num_out_res)
 		out_port = &(in_port->data[0]);
 
@@ -1985,20 +2208,32 @@ static int cam_ife_mgr_acquire_cid_res(
 
 
 	/* Try acquiring CID resource from previously acquired HW in
-	   same context */
+	   same context (or, under group ownership, in the same group) */
 	if (0 == cam_ife_mgr_attempt_reuse_cid_res(
-			ife_ctx, cid_res_temp, &csid_acquire,
-			&acquired_cnt, ife_ctx->dynamic_rdi_alloc))
+			cid_res_list_head, cid_res_temp, &csid_acquire,
+			&acquired_cnt,
+			ife_ctx->dynamic_rdi_alloc || ife_ctx->per_port_en))
 		goto acquire_successful;
 
-	/* Try acquiring CID resource from previously acquired HW from other
-	   used contexts */
-	if (ife_ctx->dynamic_rdi_alloc) {
+	/*
+	 * Try acquiring CID resource from previously acquired HW from other
+	 * used contexts. Skipped under group ownership: the group outlives
+	 * any one context, so it must not reuse another context's CIDs.
+	 */
+	if (!grp_cfg && (ife_ctx->dynamic_rdi_alloc || ife_ctx->per_port_en)) {
 		list_for_each_entry(ife_ctx_iterator, &ife_hw_mgr->used_ctx_list,
 			list) {
+			if (ife_ctx->per_port_en &&
+				(!ife_ctx_iterator->per_port_en ||
+				ife_ctx_iterator->per_port_grp_index !=
+					ife_ctx->per_port_grp_index))
+				continue;
+
 			if (0 == cam_ife_mgr_attempt_reuse_cid_res(
-					ife_ctx_iterator, cid_res_temp, &csid_acquire,
-					&acquired_cnt, ife_ctx->dynamic_rdi_alloc))
+					&ife_ctx_iterator->res_list_ife_cid,
+					cid_res_temp, &csid_acquire,
+					&acquired_cnt,
+					ife_ctx->dynamic_rdi_alloc || ife_ctx->per_port_en))
 					goto acquire_successful;
 		}
 	}
@@ -2012,10 +2247,12 @@ static int cam_ife_mgr_acquire_cid_res(
 	if (ife_ctx->is_fe_enabled ||
 		ife_ctx->dsp_enabled)
 		rc = cam_ife_hw_mgr_acquire_csid_hw(ife_hw_mgr,
-			&csid_acquire, true, ife_ctx->dynamic_rdi_alloc);
+			&csid_acquire, true,
+			ife_ctx->dynamic_rdi_alloc || ife_ctx->per_port_en);
 	else
 		rc = cam_ife_hw_mgr_acquire_csid_hw(ife_hw_mgr,
-			&csid_acquire, false, ife_ctx->dynamic_rdi_alloc);
+			&csid_acquire, false,
+			ife_ctx->dynamic_rdi_alloc || ife_ctx->per_port_en);
 
 	if (rc || !csid_acquire.node_res) {
 		CAM_ERR(CAM_ISP, "No %d paths available rc %d rsrc %p",
@@ -2042,7 +2279,7 @@ acquire_successful:
 	if (in_port->num_out_res)
 		cid_res_temp->is_secure = out_port->secure_mode;
 
-	cam_ife_hw_mgr_put_res(&ife_ctx->res_list_ife_cid, cid_res);
+	cam_ife_hw_mgr_put_res(cid_res_list_head, cid_res);
 
 	/*
 	 * Acquire left if not already acquired.
@@ -2096,7 +2333,7 @@ acquire_successful:
 
 	return 0;
 put_res:
-	cam_ife_hw_mgr_put_res(&ife_ctx->free_res_list, cid_res);
+	cam_ife_hw_mgr_put_res(free_res_list_head, cid_res);
 end:
 	return rc;
 
@@ -2148,7 +2385,8 @@ static int cam_ife_hw_mgr_acquire_res_ife_csid_pxl(
 	struct cam_ife_hw_mgr_ctx           *ife_ctx,
 	struct cam_isp_in_port_generic_info *in_port,
 	bool                                 is_ipp,
-	bool                                 crop_enable)
+	bool                                 crop_enable,
+	struct cam_ife_hw_mgr_stream_grp_config *grp_cfg)
 {
 	int rc = -1;
 	int i;
@@ -2160,8 +2398,19 @@ static int cam_ife_hw_mgr_acquire_res_ife_csid_pxl(
 	struct cam_hw_intf                       *hw_intf;
 	struct cam_csid_hw_reserve_resource_args  csid_acquire;
 	enum cam_ife_pix_path_res_id              path_res_id;
+	struct list_head                         *free_res_list_head;
+	struct list_head                         *csid_res_list_head;
 
 	ife_hw_mgr = ife_ctx->hw_mgr;
+
+	if (grp_cfg) {
+		free_res_list_head = &grp_cfg->free_res_list;
+		csid_res_list_head = &grp_cfg->res_ife_csid_list;
+	} else {
+		free_res_list_head = &ife_ctx->free_res_list;
+		csid_res_list_head = &ife_ctx->res_list_ife_csid;
+	}
+
 	/* get cid resource */
 	if (is_ipp)
 		path_res_id = CAM_IFE_PIX_PATH_RES_IPP;
@@ -2169,14 +2418,14 @@ static int cam_ife_hw_mgr_acquire_res_ife_csid_pxl(
 		path_res_id = CAM_IFE_PIX_PATH_RES_PPP;
 
 	rc = cam_ife_mgr_acquire_cid_res(ife_ctx, in_port, &cid_res,
-		&path_res_id);
+		&path_res_id, grp_cfg, NULL);
 
 	if (rc) {
 		CAM_ERR(CAM_ISP, "Acquire IFE CID resource Failed");
 		goto end;
 	}
 
-	rc = cam_ife_hw_mgr_get_res(&ife_ctx->free_res_list, &csid_res);
+	rc = cam_ife_hw_mgr_get_res(free_res_list_head, &csid_res);
 	if (rc) {
 		CAM_ERR(CAM_ISP, "No more free hw mgr resource");
 		goto end;
@@ -2243,7 +2492,7 @@ static int cam_ife_hw_mgr_acquire_res_ife_csid_pxl(
 			(i == 0) ? "left" : "right", hw_intf->hw_idx,
 			(is_ipp) ? "IPP" : "PPP");
 	}
-	cam_ife_hw_mgr_put_res(&ife_ctx->res_list_ife_csid, &csid_res);
+	cam_ife_hw_mgr_put_res(csid_res_list_head, &csid_res);
 	cid_res->num_children++;
 
 	CAM_DBG(CAM_ISP, "acquire res %d CID children = %d",
@@ -2251,12 +2500,12 @@ static int cam_ife_hw_mgr_acquire_res_ife_csid_pxl(
 
 	return 0;
 put_res:
-	cam_ife_hw_mgr_put_res(&ife_ctx->free_res_list, &csid_res);
+	cam_ife_hw_mgr_put_res(free_res_list_head, &csid_res);
 end:
 	return rc;
 }
 
-static enum cam_ife_pix_path_res_id
+enum cam_ife_pix_path_res_id
 	cam_ife_hw_mgr_get_ife_csid_rdi_res_type(
 	uint32_t                 out_port_type)
 {
@@ -2265,15 +2514,19 @@ static enum cam_ife_pix_path_res_id
 
 	switch (out_port_type) {
 	case CAM_ISP_IFE_OUT_RES_RDI_0:
+	case CAM_ISP_IFE_OUT_RES_VIRTUAL_RDI0:
 		path_id = CAM_IFE_PIX_PATH_RES_RDI_0;
 		break;
 	case CAM_ISP_IFE_OUT_RES_RDI_1:
+	case CAM_ISP_IFE_OUT_RES_VIRTUAL_RDI1:
 		path_id = CAM_IFE_PIX_PATH_RES_RDI_1;
 		break;
 	case CAM_ISP_IFE_OUT_RES_RDI_2:
+	case CAM_ISP_IFE_OUT_RES_VIRTUAL_RDI2:
 		path_id = CAM_IFE_PIX_PATH_RES_RDI_2;
 		break;
 	case CAM_ISP_IFE_OUT_RES_RDI_3:
+	case CAM_ISP_IFE_OUT_RES_VIRTUAL_RDI3:
 		path_id = CAM_IFE_PIX_PATH_RES_RDI_3;
 		break;
 	default:
@@ -2287,57 +2540,116 @@ static enum cam_ife_pix_path_res_id
 	return path_id;
 }
 
-static int cam_ife_hw_mgr_acquire_res_ife_csid_rdi(
+/*
+ * With @grp_cfg the pool is sized by what user space registered for the group,
+ * NOT by this context's out_port list.
+ */
+int cam_ife_hw_mgr_acquire_res_ife_csid_rdi(
 	struct cam_ife_hw_mgr_ctx           *ife_ctx,
 	struct cam_isp_in_port_generic_info *in_port,
-	uint32_t                            *acq_res_id)
+	uint32_t                            *acq_res_id,
+	struct cam_ife_hw_mgr_stream_grp_config *grp_cfg)
 {
 	int rc = -EINVAL;
 	int i;
+	int vc_dt_stream_cfg_idx = -1;
 
-	struct cam_ife_hw_mgr                 *ife_hw_mgr;
-	struct cam_isp_hw_mgr_res             *csid_res;
+	struct cam_isp_hw_mgr_res             *csid_res = NULL;
 	struct cam_isp_hw_mgr_res             *cid_res;
 	struct cam_hw_intf                    *hw_intf;
 	struct cam_isp_out_port_generic_info  *out_port;
 	struct cam_csid_hw_reserve_resource_args  csid_acquire;
 	enum cam_ife_pix_path_res_id         path_res_id;
 	enum cam_ife_pix_path_res_id         org_path_res_id;
+	struct list_head                     *free_res_list_head;
+	struct list_head                     *csid_res_list_head;
+	uint32_t                              out_res_count;
 
-	ife_hw_mgr = ife_ctx->hw_mgr;
+	if (grp_cfg) {
+		free_res_list_head = &grp_cfg->free_res_list;
+		csid_res_list_head = &grp_cfg->res_ife_csid_list;
+		out_res_count      = grp_cfg->rdi_stream_cfg_cnt;
 
-	for (i = 0; i < in_port->num_out_res; i++) {
-		out_port = &in_port->data[i];
-		path_res_id = cam_ife_hw_mgr_get_ife_csid_rdi_res_type(
-			out_port->res_type);
-		if (path_res_id == CAM_IFE_PIX_PATH_RES_MAX)
-			continue;
+		/*
+		 * path_reserve() dereferences out_port unconditionally; the
+		 * real format arrives with the re-dress at link time.
+		 */
+		if (!in_port->num_out_res) {
+			CAM_ERR(CAM_ISP,
+				"ctx:%u grp:%u per-port acquire with no out_port",
+				ife_ctx->ctx_index, ife_ctx->per_port_grp_index);
+			return -EINVAL;
+		}
+	} else {
+		free_res_list_head = &ife_ctx->free_res_list;
+		csid_res_list_head = &ife_ctx->res_list_ife_csid;
+		out_res_count      = in_port->num_out_res;
+	}
+
+	for (i = 0; i < out_res_count; i++) {
+		int      tries;
+		int      r;
+		bool     try_again;
+		enum cam_ife_pix_path_res_id rdis[CAM_IFE_CSID_RDI_MAX];
+
+		if (grp_cfg) {
+			/* Seed the candidate walk with the i'th physical RDI */
+			out_port = &in_port->data[0];
+			path_res_id = CAM_IFE_PIX_PATH_RES_RDI_0 + i;
+			if (path_res_id > CAM_IFE_PIX_PATH_RES_RDI_3) {
+				CAM_ERR(CAM_ISP,
+					"grp:%u registered %u RDI streams, only %d physical RDI paths exist",
+					ife_ctx->per_port_grp_index, out_res_count,
+					CAM_IFE_CSID_RDI_MAX);
+				rc = -EINVAL;
+				goto end;
+			}
+		} else {
+			out_port = &in_port->data[i];
+			path_res_id = cam_ife_hw_mgr_get_ife_csid_rdi_res_type(
+				out_port->res_type);
+			if (path_res_id == CAM_IFE_PIX_PATH_RES_MAX)
+				continue;
+		}
 
 		org_path_res_id = path_res_id;
 
-		/* get cid resource */
-		rc = cam_ife_mgr_acquire_cid_res(ife_ctx, in_port, &cid_res,
-			&path_res_id);
-		if (rc) {
-			CAM_ERR(CAM_ISP, "Acquire IFE CID resource Failed");
-			goto end;
-		}
-
 		/* For each RDI we need CID + PATH resource */
-		rc = cam_ife_hw_mgr_get_res(&ife_ctx->free_res_list,
+		rc = cam_ife_hw_mgr_get_res(free_res_list_head,
 			&csid_res);
 		if (rc) {
 			CAM_ERR(CAM_ISP, "No more free hw mgr resource");
 			goto end;
 		}
 
+		/* Distribute vc/dt first: CID and PATH must get the same pair */
+		if (ife_ctx->per_port_en) {
+			rc = cam_ife_hw_mgr_update_vc_dt_stream_grp(csid_res,
+				ife_ctx->per_port_grp_index, path_res_id,
+				&vc_dt_stream_cfg_idx);
+			if (rc)
+				goto put_res;
+		}
+
+		/* get cid resource */
+		rc = cam_ife_mgr_acquire_cid_res(ife_ctx, in_port, &cid_res,
+			&path_res_id, grp_cfg,
+			ife_ctx->per_port_en ? csid_res : NULL);
+		if (rc) {
+			CAM_ERR(CAM_ISP, "Acquire IFE CID resource Failed");
+			goto put_res;
+		}
+
 		memset(&csid_acquire, 0, sizeof(csid_acquire));
-		csid_acquire.res_id = path_res_id;
 		csid_acquire.res_type = CAM_ISP_RESOURCE_PIX_PATH;
 		csid_acquire.cid = cid_res->hw_res[0]->res_id;
+		/*
+		 * A context claiming this path later must link the same CID
+		 * to get the CSI2 RX programmed.
+		 */
+		csid_res->per_port.cid = csid_acquire.cid;
 		csid_acquire.in_port = in_port;
 		csid_acquire.out_port = out_port;
-		csid_acquire.node_res = NULL;
 		csid_acquire.event_cb = cam_ife_hw_mgr_event_handler;
 		csid_acquire.priv = ife_ctx;
 
@@ -2353,9 +2665,44 @@ static int cam_ife_hw_mgr_acquire_res_ife_csid_rdi(
 		else
 			csid_acquire.sync_mode = CAM_ISP_HW_SYNC_NONE;
 
+		if (ife_ctx->per_port_en) {
+			csid_acquire.per_port_acquire = true;
+			csid_acquire.per_port_grp_index = ife_ctx->per_port_grp_index;
+			csid_acquire.vc            = csid_res->per_port.vc;
+			csid_acquire.dt            = csid_res->per_port.dt;
+			csid_acquire.decode_format = csid_res->per_port.decode_format;
+		}
+
+		/*
+		 * Every virtual RDI out_port resolves to the same path_res_id,
+		 * so without this walk every sibling would collide on the
+		 * same physical path.
+		 */
+		tries = 0;
+		rdis[tries++] = path_res_id;
+		for (r = CAM_IFE_PIX_PATH_RES_RDI_0;
+			r <= CAM_IFE_PIX_PATH_RES_RDI_3; r++) {
+			if (r != path_res_id)
+				rdis[tries++] = r;
+		}
+
+		/* A PATH must colocate on the same CSID block as its CID */
 		hw_intf = cid_res->hw_res[0]->hw_intf;
-		rc = hw_intf->hw_ops.reserve(hw_intf->hw_priv,
-			&csid_acquire, sizeof(csid_acquire));
+		tries = 0;
+		try_again = true;
+		while (try_again) {
+			try_again = false;
+			csid_acquire.res_id = rdis[tries];
+			csid_acquire.node_res = NULL;
+			rc = hw_intf->hw_ops.reserve(hw_intf->hw_priv,
+				&csid_acquire, sizeof(csid_acquire));
+			if ((rc == -EAGAIN || rc == -EINVAL) &&
+				ife_ctx->per_port_en &&
+				(tries < CAM_IFE_CSID_RDI_MAX - 1)) {
+				try_again = true;
+				tries++;
+			}
+		}
 		if (rc) {
 			CAM_ERR(CAM_ISP,
 				"CSID Path reserve failed hw=%d rc=%d cid=%d",
@@ -2373,17 +2720,32 @@ static int cam_ife_hw_mgr_acquire_res_ife_csid_rdi(
 
 		csid_res->res_type = CAM_ISP_RESOURCE_PIX_PATH;
 		csid_res->res_id = csid_acquire.res_id;
-		*acq_res_id |= ((uint32_t)csid_acquire.res_id) << ACQUIRED_IFE_RES_SHIFT(org_path_res_id);
+
+		if (!grp_cfg) {
+			*acq_res_id |= ((uint32_t)csid_acquire.res_id) <<
+				ACQUIRED_IFE_RES_SHIFT(org_path_res_id);
+
+			cam_ife_hw_mgr_update_res_virtual_mapping_table(
+				ife_ctx, csid_acquire.res_id, out_port->res_type);
+		}
+
 		csid_res->is_dual_isp = 0;
 		csid_res->hw_res[0] = csid_acquire.node_res;
 		csid_res->hw_res[1] = NULL;
-		cam_ife_hw_mgr_put_res(&ife_ctx->res_list_ife_csid, &csid_res);
+
+		cam_ife_hw_mgr_put_res(csid_res_list_head, &csid_res);
 		cid_res->num_children++;
+		/* Consumed: forget it so a later failure unwinds only its own */
+		vc_dt_stream_cfg_idx = -1;
 	}
 
 	return 0;
 put_res:
-	cam_ife_hw_mgr_put_res(&ife_ctx->free_res_list, &csid_res);
+	/* Return the slot, or it stays consumed for the whole session */
+	if (ife_ctx->per_port_en)
+		cam_ife_hw_mgr_undo_vc_dt_stream_grp(ife_ctx->per_port_grp_index,
+			vc_dt_stream_cfg_idx);
+	cam_ife_hw_mgr_put_res(free_res_list_head, &csid_res);
 end:
 	return rc;
 }
@@ -2576,6 +2938,9 @@ static int cam_ife_mgr_get_dynamic_rdi_alloc(
 	uint32_t acquire_info_size)
 {
 	struct cam_isp_in_port_info_v2 *in_port = NULL;
+	uint32_t offset;
+	uint32_t in_port_length;
+	uint32_t i;
 
 	if (acquire_hw_info->input_info_offset >=
 		acquire_hw_info->input_info_size) {
@@ -2586,13 +2951,28 @@ static int cam_ife_mgr_get_dynamic_rdi_alloc(
 		return -EINVAL;
 	}
 
-	in_port = (struct cam_isp_in_port_info_v2 *)
-		((uint8_t *)&acquire_hw_info->data +
-		 acquire_hw_info->input_info_offset);
+	if (ife_ctx->is_offline)
+		return 0;
 
-	if (!ife_ctx->is_offline &&
-	    in_port->feature_flag & CAM_ISP_PARAM_DYNAMIC_RDI_EN)
-		ife_ctx->dynamic_rdi_alloc = true;
+	/* Scan every in_port: the flag has to be ctx-wide for the per-port check */
+	offset = acquire_hw_info->input_info_offset;
+	for (i = 0; i < acquire_hw_info->num_inputs &&
+		offset < acquire_hw_info->input_info_size; i++) {
+		in_port = (struct cam_isp_in_port_info_v2 *)
+			((uint8_t *)&acquire_hw_info->data + offset);
+
+		if (in_port->feature_flag & CAM_ISP_PARAM_DYNAMIC_RDI_EN) {
+			ife_ctx->dynamic_rdi_alloc = true;
+			CAM_DBG(CAM_ISP,
+				"in_port[%u] sensor:%u requests DYNAMIC_RDI_EN, setting ctx-wide dynamic_rdi_alloc",
+				i, in_port->ife_res_1);
+		}
+
+		in_port_length = sizeof(struct cam_isp_in_port_info_v2) +
+			(in_port->num_out_res - 1) *
+			sizeof(struct cam_isp_out_port_info_v2);
+		offset += in_port_length;
+	}
 
 	return 0;
 }
@@ -2663,7 +3043,7 @@ static int cam_ife_hw_mgr_acquire_res_ife_bus_rd(
 {
 	int                                         rc = -EINVAL, j;
 	int                                         i = CAM_ISP_HW_SPLIT_LEFT;
-	struct cam_vfe_acquire_args                 vfe_acquire;
+	struct cam_vfe_acquire_args                 vfe_acquire = {0};
 	struct cam_isp_hw_mgr_res                  *ife_bus_rd_res;
 	struct cam_hw_intf                         *hw_intf;
 	struct cam_ife_hw_mgr                      *ife_hw_mgr;
@@ -2765,7 +3145,7 @@ static int cam_ife_hw_mgr_acquire_offline_res_ife_camif(
 	int                                         i = CAM_ISP_HW_SPLIT_LEFT;
 	struct cam_isp_hw_mgr_res                  *ife_src_res;
 	struct cam_isp_hw_mgr_res                  *ife_bus_rd_res;
-	struct cam_vfe_acquire_args                 vfe_acquire;
+	struct cam_vfe_acquire_args                 vfe_acquire = {0};
 	struct cam_hw_intf                         *hw_intf;
 	struct cam_ife_hw_mgr                      *ife_hw_mgr;
 
@@ -2921,7 +3301,7 @@ static int cam_ife_mgr_acquire_hw_for_offline_ctx(
 		goto err;
 	}
 
-	rc = cam_ife_hw_mgr_acquire_res_ife_out(ife_ctx, in_port);
+	rc = cam_ife_hw_mgr_acquire_res_ife_out(ife_ctx, in_port, NULL);
 	if (rc) {
 		CAM_ERR(CAM_ISP, "Acquire IFE OUT resource Failed");
 		goto err;
@@ -2973,43 +3353,66 @@ static int cam_ife_mgr_acquire_hw_for_ctx(
 		}
 	}
 
-	if (in_port->ipp_count || in_port->lcr_count) {
-		/* get ife csid IPP resource */
-		rc = cam_ife_hw_mgr_acquire_res_ife_csid_pxl(ife_ctx,
-			in_port, true, crop_enable);
-		if (rc) {
-			CAM_ERR(CAM_ISP,
-				"Acquire IFE CSID IPP/LCR resource Failed");
-			goto err;
-		}
-	}
-
-	if (in_port->rdi_count) {
-		/* get ife csid RDI resource */
-		rc = cam_ife_hw_mgr_acquire_res_ife_csid_rdi(ife_ctx, in_port, &acq_res_id);
-		if (rc) {
-			CAM_ERR(CAM_ISP,
-				"Acquire IFE CSID RDI resource Failed");
-			goto err;
-		}
-	}
-
-	if (in_port->ppp_count) {
-		/* get ife csid PPP resource */
-
-		/* If both IPP and PPP paths are requested with the same vc dt
-		 * it is implied that the sensor is a type 3 PD sensor. Crop
-		 * must be enabled for this sensor on PPP path as well.
+	if (ife_ctx->per_port_en) {
+		/*
+		 * The sensor group owns the whole CSID -> VFE_IN -> VFE_OUT
+		 * chain: reserve its pool if first in the group, else link to
+		 * what a sibling reserved.
 		 */
-		if (!in_port->ipp_count)
-			crop_enable = false;
-
-		rc = cam_ife_hw_mgr_acquire_res_ife_csid_pxl(ife_ctx,
-			in_port, false, crop_enable);
+		rc = cam_ife_hw_mgr_acquire_res_stream_grp(ife_ctx, in_port,
+			&acq_res_id, acquired_hw_id, acquired_hw_path);
 		if (rc) {
 			CAM_ERR(CAM_ISP,
-				"Acquire IFE CSID PPP resource Failed");
+				"ctx:%u Acquire per-port group resources failed rc:%d",
+				ife_ctx->ctx_index, rc);
 			goto err;
+		}
+
+		/* same mask, from the same two sources, as the branch below */
+		ife_ctx->dynamic_rdi_mask |= (acquired_hw_path[0] | acq_res_id);
+
+		goto per_port_grp_ref;
+	} else {
+		if (in_port->ipp_count || in_port->lcr_count) {
+			/* get ife csid IPP resource */
+			rc = cam_ife_hw_mgr_acquire_res_ife_csid_pxl(ife_ctx,
+				in_port, true, crop_enable, NULL);
+			if (rc) {
+				CAM_ERR(CAM_ISP,
+					"Acquire IFE CSID IPP/LCR resource Failed");
+				goto err;
+			}
+		}
+
+		if (in_port->rdi_count) {
+			/* get ife csid RDI resource */
+			rc = cam_ife_hw_mgr_acquire_res_ife_csid_rdi(ife_ctx,
+				in_port, &acq_res_id, NULL);
+			if (rc) {
+				CAM_ERR(CAM_ISP,
+					"Acquire IFE CSID RDI resource Failed");
+				goto err;
+			}
+		}
+
+		if (in_port->ppp_count) {
+			/* get ife csid PPP resource */
+
+			/* If both IPP and PPP paths are requested with the same
+			 * vc dt it is implied that the sensor is a type 3 PD
+			 * sensor. Crop must be enabled for this sensor on PPP
+			 * path as well.
+			 */
+			if (!in_port->ipp_count)
+				crop_enable = false;
+
+			rc = cam_ife_hw_mgr_acquire_res_ife_csid_pxl(ife_ctx,
+				in_port, false, crop_enable, NULL);
+			if (rc) {
+				CAM_ERR(CAM_ISP,
+					"Acquire IFE CSID PPP resource Failed");
+				goto err;
+			}
 		}
 	}
 
@@ -3017,7 +3420,7 @@ static int cam_ife_mgr_acquire_hw_for_ctx(
 	if (in_port->ipp_count || in_port->ppp_count || in_port->rdi_count) {
 		rc = cam_ife_hw_mgr_acquire_res_ife_src(ife_ctx,
 			in_port, false,
-			acquired_hw_id, acquired_hw_path);
+			acquired_hw_id, acquired_hw_path, NULL);
 
 		ife_ctx->dynamic_rdi_mask |= (acquired_hw_path[0] | acq_res_id);
 
@@ -3030,7 +3433,7 @@ static int cam_ife_mgr_acquire_hw_for_ctx(
 
 	if (in_port->lcr_count) {
 		rc = cam_ife_hw_mgr_acquire_res_ife_src(ife_ctx, in_port, true,
-		acquired_hw_id, acquired_hw_path);
+		acquired_hw_id, acquired_hw_path, NULL);
 
 		if (rc) {
 			CAM_ERR(CAM_ISP, "Acquire IFE LCR SRC resource Failed");
@@ -3039,10 +3442,35 @@ static int cam_ife_mgr_acquire_hw_for_ctx(
 	}
 
 	CAM_DBG(CAM_ISP, "Acquiring IFE OUT resource...");
-	rc = cam_ife_hw_mgr_acquire_res_ife_out(ife_ctx, in_port);
+	rc = cam_ife_hw_mgr_acquire_res_ife_out(ife_ctx, in_port, NULL);
 	if (rc) {
 		CAM_ERR(CAM_ISP, "Acquire IFE OUT resource Failed");
 		goto err;
+	}
+
+per_port_grp_ref:
+	if (ife_ctx->per_port_en) {
+		struct cam_ife_hw_mgr_stream_grp_config *grp_cfg;
+
+		mutex_lock(&g_ife_sns_grp_cfg_lock);
+		grp_cfg = (ife_ctx->per_port_grp_index < CAM_IFE_SENSOR_GROUP_MAX) ?
+			g_ife_sns_grp_cfg.grp_cfg[ife_ctx->per_port_grp_index] : NULL;
+		if (!grp_cfg) {
+			mutex_unlock(&g_ife_sns_grp_cfg_lock);
+			CAM_ERR(CAM_ISP,
+				"ctx:%d per-port grp:%u registry slot vanished during acquire",
+				ife_ctx->ctx_index, ife_ctx->per_port_grp_index);
+			rc = -EINVAL;
+			goto err;
+		}
+		/* acquire_cnt was already taken by the per-port check */
+		grp_cfg->hw_ctx_cnt++;
+		ife_ctx->per_port_hw_ctx_taken = true;
+		CAM_DBG(CAM_ISP,
+			"grp_cfg[%u] ctx:%d acquired: acquire_cnt:%u hw_ctx_cnt:%u",
+			ife_ctx->per_port_grp_index, ife_ctx->ctx_index,
+			grp_cfg->acquire_cnt, grp_cfg->hw_ctx_cnt);
+		mutex_unlock(&g_ife_sns_grp_cfg_lock);
 	}
 
 	return 0;
@@ -3236,6 +3664,9 @@ static int cam_ife_mgr_acquire_get_unified_structure_v2(
 	in_port->batch_size      =  in->batch_size;
 	in_port->dsp_mode        =  in->dsp_mode;
 	in_port->fe_unpacker_fmt =  in->format;
+	/* ife_res_1 is the deprecated UAPI name for the sensor id */
+	in_port->sensor_id       =  in->ife_res_1;
+	in_port->feature_flag    =  in->feature_flag;
 	in_port->hbi_cnt         =  in->hbi_cnt;
 	in_port->cust_node       =  in->cust_node;
 	in_port->horizontal_bin  =  in->horizontal_bin;
@@ -3367,6 +3798,10 @@ static int cam_ife_mgr_acquire_hw(void *hw_mgr_priv, void *acquire_hw_args)
 			CAM_ERR(CAM_ISP, "Failed in parsing: %d", rc);
 			goto free_mem;
 		}
+
+		rc = cam_ife_mgr_check_per_port_enable(ife_ctx, &in_port[i]);
+		if (rc)
+			goto free_mem;
 		CAM_DBG(CAM_ISP, "in_res_type %x", in_port->res_type);
 
 		cam_ife_hw_mgr_preprocess_port(ife_ctx, &in_port[i]);
@@ -3508,8 +3943,13 @@ static int cam_ife_mgr_acquire_hw(void *hw_mgr_priv, void *acquire_hw_args)
 	return 0;
 
 free_res:
+	/* release_hw_for_ctx() drops the per-port registry ref itself */
 	cam_ife_hw_mgr_release_hw_for_ctx(ife_ctx);
+	goto free_in_port;
 free_mem:
+	/* Drop the ref taken by the per-port check; early bail-outs only */
+	cam_ife_mgr_put_per_port_ref(ife_ctx);
+free_in_port:
 	if (in_port) {
 		for (i = 0; i < acquire_hw_info->num_inputs; i++) {
 			kfree(in_port[i].data);
@@ -4433,6 +4873,12 @@ static int cam_ife_mgr_stop_hw(void *hw_mgr_priv, void *stop_hw_args)
 
 	CAM_DBG(CAM_ISP, "Halting CSIDs");
 
+	/*
+	 * Halt unconditionally: a "last context out" gate leaks, because the
+	 * sibling that stops first would skip the halt and the last one
+	 * cannot see its list. Group teardown is in cam_ife_csid_stop().
+	 */
+
 	/* get master base index first */
 	for (i = 0; i < ctx->num_base; i++) {
 		if (ctx->base[i].split_id == CAM_ISP_HW_SPLIT_LEFT) {
@@ -4698,6 +5144,7 @@ static int cam_ife_mgr_start_hw(void *hw_mgr_priv, void *start_hw_args)
 	struct cam_isp_hw_mgr_res        *hw_mgr_res;
 	struct cam_isp_resource_node     *rsrc_node = NULL;
 	uint32_t                          i, camif_debug;
+	uint64_t                          csid_debug;
 	bool                              res_rdi_context_set = false;
 	uint32_t                          primary_rdi_src_res;
 	uint32_t                          primary_rdi_out_res;
@@ -4744,13 +5191,15 @@ static int cam_ife_mgr_start_hw(void *hw_mgr_priv, void *start_hw_args)
 	}
 
 	/* set current csid debug information to CSID HW */
+	csid_debug = g_ife_hw_mgr.debug_cfg.csid_debug;
+	if (g_ife_hw_mgr.debug_cfg.enable_cdr_sweep_debug)
+		csid_debug |= CAM_IFE_CSID_DEBUG_ENABLE_CDR_SWEEP;
 	for (i = 0; i < CAM_IFE_CSID_HW_NUM_MAX; i++) {
 		if (g_ife_hw_mgr.csid_devices[i])
 			rc = g_ife_hw_mgr.csid_devices[i]->hw_ops.process_cmd(
 				g_ife_hw_mgr.csid_devices[i]->hw_priv,
 				CAM_IFE_CSID_SET_CSID_DEBUG,
-				&g_ife_hw_mgr.debug_cfg.csid_debug,
-				sizeof(g_ife_hw_mgr.debug_cfg.csid_debug));
+				&csid_debug, sizeof(csid_debug));
 	}
 
 	camif_debug = g_ife_hw_mgr.debug_cfg.camif_debug;
@@ -4771,6 +5220,11 @@ static int cam_ife_mgr_start_hw(void *hw_mgr_priv, void *start_hw_args)
 		}
 	}
 
+	/*
+	 * Init unconditionally: skipping the second sibling leaves its RDI
+	 * path short of INIT_HW, which cam_ife_csid_enable_rdi_path()
+	 * rejects. Shared HW refcounts on open_count and csi2_cfg_cnt.
+	 */
 	rc = cam_ife_hw_mgr_init_hw(ctx);
 	if (rc) {
 		CAM_ERR(CAM_ISP, "Init failed");
@@ -4815,7 +5269,7 @@ start_only:
 
 	CAM_DBG(CAM_ISP, "START IFE OUT ... in ctx id:%d",
 		ctx->ctx_index);
-	/* start the IFE out devices */
+	/* Start the IFE out devices */
 	for (i = 0; i < max_ife_out_res; i++) {
 		hw_mgr_res = &ctx->res_list_ife_out[i];
 		switch (hw_mgr_res->res_id) {
@@ -4887,7 +5341,7 @@ start_only:
 
 	CAM_DBG(CAM_ISP, "START CID SRC ... in ctx id:%d",
 		ctx->ctx_index);
-	/* Start the IFE CID HW devices */
+	/* Start the IFE CID HW devices; CSI2 RX refcounts on csi2_cfg_cnt */
 	list_for_each_entry(hw_mgr_res, &ctx->res_list_ife_cid, list) {
 		rc = cam_ife_hw_mgr_start_hw_res(hw_mgr_res, ctx);
 		if (rc) {
@@ -5045,6 +5499,17 @@ static int cam_ife_mgr_release_hw(void *hw_mgr_priv,
 	ctx->pf_mid_found = false;
 	ctx->last_cdm_done_req = 0;
 	atomic_set(&ctx->overflow_pending, 0);
+
+	/*
+	 * Otherwise mapping_table, appended to without clearing, fills up
+	 * after CAM_IFE_CSID_RDI_MAX context reuses.
+	 */
+	memset(&ctx->mapping_table, 0, sizeof(ctx->mapping_table));
+	ctx->per_port_en = false;
+	ctx->per_port_grp_index = 0;
+	ctx->per_port_hw_ctx_taken = false;
+	ctx->virtual_rdi_mapping_cb = NULL;
+
 	for (i = 0; i < CAM_IFE_HW_NUM_MAX; i++) {
 		ctx->sof_cnt[i] = 0;
 		ctx->eof_cnt[i] = 0;
@@ -5452,7 +5917,28 @@ static int cam_isp_blob_hfr_update(
 	kmd_buf_info = blob_info->kmd_buf_info;
 	for (i = 0; i < hfr_config->num_ports; i++) {
 		port_hfr_config = &hfr_config->port_hfr_config_flex[i];
-		res_id_out = port_hfr_config->resource_type & 0xFF;
+
+		if (ctx->per_port_en &&
+			cam_ife_hw_mgr_is_virtual_rdi_out_res(
+				port_hfr_config->resource_type)) {
+			int resolved_out_port;
+
+			resolved_out_port =
+				cam_ife_hw_mgr_get_virtual_mapping_out_port(
+					prepare->ctxt_to_hw_map,
+					port_hfr_config->resource_type, true);
+			/* Check before masking: -EINVAL & 0xFF == 0xea */
+			if (resolved_out_port < 0) {
+				CAM_ERR(CAM_ISP,
+					"Failed to resolve virtual rdi out restype:0x%x ctx:%u rc:%d",
+					port_hfr_config->resource_type,
+					ctx->ctx_index, resolved_out_port);
+				return resolved_out_port;
+			}
+			res_id_out = resolved_out_port & 0xFF;
+		} else {
+			res_id_out = port_hfr_config->resource_type & 0xFF;
+		}
 
 		CAM_DBG(CAM_ISP, "hfr config idx %d, type=%d", i,
 			res_id_out);
@@ -5944,6 +6430,8 @@ static int cam_isp_blob_vfe_out_update(
 			kmd_buf_remain_size,
 			(void *)wm_config,
 			&bytes_used);
+		CAM_DBG(CAM_ISP, "cam_isp_add_cmd_buf_update port_type:0x%x res_id_out:%d rc:%d bytes_used:%u",
+			wm_config->port_type, res_id_out, rc, bytes_used);
 		if (rc < 0) {
 			CAM_ERR(CAM_ISP,
 				"Failed to update VFE Out out_type:0x%X base_idx:%d bytes_used:%u rc:%d",
@@ -6771,6 +7259,10 @@ static int cam_ife_mgr_prepare_hw_update(void *hw_mgr_priv,
 	prepare->num_in_map_entries = 0;
 	prepare->num_out_map_entries = 0;
 	prepare->num_reg_dump_buf = 0;
+
+	prepare_hw_data->per_port_enable = ctx->per_port_en;
+	if (ctx->virtual_rdi_mapping_cb)
+		prepare_hw_data->virtual_rdi_mapping_cb = ctx->virtual_rdi_mapping_cb;
 
 	memset(&prepare_hw_data->bw_config[0], 0x0,
 		sizeof(prepare_hw_data->bw_config[0]) *
@@ -8278,7 +8770,7 @@ static int cam_ife_hw_mgr_handle_hw_buf_done(
 	return 0;
 }
 
-static int cam_ife_hw_mgr_event_handler(
+int cam_ife_hw_mgr_event_handler(
 	void                                *priv,
 	uint32_t                             evt_id,
 	void                                *evt_info)
@@ -8433,6 +8925,9 @@ static int cam_ife_hw_mgr_debug_register(void)
 	debugfs_create_bool("disable_ubwc_comp", 0644,
 		g_ife_hw_mgr.debug_cfg.dentry,
 		&g_ife_hw_mgr.debug_cfg.disable_ubwc_comp);
+	debugfs_create_bool("enable_cdr_sweep_debug", 0644,
+		g_ife_hw_mgr.debug_cfg.dentry,
+		&g_ife_hw_mgr.debug_cfg.enable_cdr_sweep_debug);
 
 end:
 	g_ife_hw_mgr.debug_cfg.enable_recovery = 0;
@@ -8454,6 +8949,10 @@ int cam_ife_hw_mgr_init(struct cam_hw_mgr_intf *hw_mgr_intf, int *iommu_hdl)
 	struct cam_isp_hw_bus_cap isp_bus_cap = {0};
 
 	memset(&g_ife_hw_mgr, 0, sizeof(g_ife_hw_mgr));
+
+	mutex_lock(&g_ife_sns_grp_cfg_lock);
+	memset(&g_ife_sns_grp_cfg, 0, sizeof(g_ife_sns_grp_cfg));
+	mutex_unlock(&g_ife_sns_grp_cfg_lock);
 
 	mutex_init(&g_ife_hw_mgr.ctx_mutex);
 	for (i = 0, j = 0; i < CAM_IFE_HW_NUM_MAX; i++) {
@@ -8657,6 +9156,7 @@ int cam_ife_hw_mgr_init(struct cam_hw_mgr_intf *hw_mgr_intf, int *iommu_hdl)
 	hw_mgr_intf->hw_cmd = cam_ife_mgr_cmd;
 	hw_mgr_intf->hw_reset = cam_ife_mgr_reset;
 	hw_mgr_intf->hw_dump = cam_ife_mgr_dump;
+	hw_mgr_intf->hw_update_sensor_grp_stream_cfg = cam_ife_mgr_update_sensor_grp_stream_cfg;
 
 	if (iommu_hdl)
 		*iommu_hdl = g_ife_hw_mgr.mgr_common.img_iommu_hdl;
@@ -8693,6 +9193,13 @@ void cam_ife_hw_mgr_deinit(void)
 	cam_req_mgr_workq_destroy(&g_ife_hw_mgr.workq);
 	debugfs_remove_recursive(g_ife_hw_mgr.debug_cfg.dentry);
 	g_ife_hw_mgr.debug_cfg.dentry = NULL;
+
+	mutex_lock(&g_ife_sns_grp_cfg_lock);
+	for (i = 0; i < CAM_IFE_SENSOR_GROUP_MAX; i++) {
+		if (g_ife_sns_grp_cfg.grp_cfg[i])
+			cam_ife_mgr_clear_sensor_stream_cfg_grp(i);
+	}
+	mutex_unlock(&g_ife_sns_grp_cfg_lock);
 
 	for (i = 0; i < CAM_IFE_CTX_MAX; i++) {
 		cam_tasklet_deinit(

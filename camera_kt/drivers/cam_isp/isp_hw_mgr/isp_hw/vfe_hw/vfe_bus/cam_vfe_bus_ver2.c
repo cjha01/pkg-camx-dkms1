@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2018-2021, The Linux Foundation. All rights reserved.
- * Copyright (c) 2024-2025, Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
 #include <linux/ratelimit.h>
@@ -662,6 +662,7 @@ static int cam_vfe_bus_get_num_wm(
 		case CAM_FORMAT_DPCM_14_8_14:
 		case CAM_FORMAT_DPCM_14_10_14:
 		case CAM_FORMAT_PLAIN8:
+		case CAM_FORMAT_PLAIN16_8:
 		case CAM_FORMAT_PLAIN16_10:
 		case CAM_FORMAT_PLAIN16_10_LSB:
 		case CAM_FORMAT_PLAIN16_12:
@@ -1138,6 +1139,12 @@ static enum cam_vfe_bus_packer_format
 	return PACKER_FMT_MAX;
 }
 
+/*
+ * @is_per_port_acquire: reserved on a sensor group's behalf, so the WM is left
+ *             flagged for a later per-port claim.
+ * @is_update: a re-dress of an already-RESERVED WM rather than a fresh
+ *             reservation. Everything computed below is software-only state.
+ */
 static int cam_vfe_bus_acquire_wm(
 	struct cam_vfe_bus_ver2_priv          *ver2_bus_priv,
 	struct cam_isp_out_port_generic_info  *out_port_info,
@@ -1146,7 +1153,9 @@ static int cam_vfe_bus_acquire_wm(
 	enum cam_vfe_bus_plane_type            plane,
 	struct cam_isp_resource_node         **wm_res,
 	uint32_t                              *client_done_mask,
-	uint32_t                               is_dual)
+	uint32_t                               is_dual,
+	bool                                   is_per_port_acquire,
+	bool                                   is_update)
 {
 	uint32_t wm_idx = 0;
 	struct cam_isp_resource_node              *wm_res_local = NULL;
@@ -1164,12 +1173,24 @@ static int cam_vfe_bus_acquire_wm(
 	}
 
 	wm_res_local = &ver2_bus_priv->bus_client[wm_idx];
-	if (wm_res_local->res_state != CAM_ISP_RESOURCE_STATE_AVAILABLE) {
-		CAM_ERR(CAM_ISP, "WM res not available state:%d",
-			wm_res_local->res_state);
-		return -EALREADY;
+	if (is_update) {
+		if (!wm_res_local->is_per_port_acquire) {
+			CAM_ERR(CAM_ISP,
+				"WM:%u not available to claim state:%d",
+				wm_idx, wm_res_local->res_state);
+			return -EBUSY;
+		}
+		wm_res_local->is_per_port_acquire = false;
+	} else {
+		if (wm_res_local->res_state !=
+			CAM_ISP_RESOURCE_STATE_AVAILABLE) {
+			CAM_ERR(CAM_ISP, "WM res not available state:%d",
+				wm_res_local->res_state);
+			return -EALREADY;
+		}
+		wm_res_local->res_state = CAM_ISP_RESOURCE_STATE_RESERVED;
+		wm_res_local->is_per_port_acquire = is_per_port_acquire;
 	}
-	wm_res_local->res_state = CAM_ISP_RESOURCE_STATE_RESERVED;
 	wm_res_local->tasklet_info = tasklet;
 
 	rsrc_data = wm_res_local->res_priv;
@@ -1210,6 +1231,7 @@ static int cam_vfe_bus_acquire_wm(
 			rsrc_data->width = rsrc_data->width * 2;
 			rsrc_data->stride = rsrc_data->width;
 			break;
+		case CAM_FORMAT_PLAIN16_8:
 		case CAM_FORMAT_PLAIN16_10:
 		case CAM_FORMAT_PLAIN16_10_LSB:
 		case CAM_FORMAT_PLAIN16_12:
@@ -2372,8 +2394,14 @@ static int cam_vfe_bus_get_secure_mode(void *priv, void *cmd_args,
 	return 0;
 }
 
-static int cam_vfe_bus_acquire_vfe_out(void *bus_priv, void *acquire_args,
-	uint32_t args_size)
+/*
+ * Nothing between here and the WM helper touches a register: the whole acquire
+ * is software state consumed later by init_hw/start. That is what makes the
+ * @is_update re-dress a plain second pass rather than a separate
+ * reprogramming path.
+ */
+static int cam_vfe_bus_acquire_vfe_out_internal(void *bus_priv,
+	void *acquire_args, uint32_t args_size, bool is_update)
 {
 	int                                     rc = -ENODEV;
 	int                                     i;
@@ -2409,7 +2437,15 @@ static int cam_vfe_bus_acquire_vfe_out(void *bus_priv, void *acquire_args,
 		return -EINVAL;
 
 	rsrc_node = &ver2_bus_priv->vfe_out[vfe_out_res_id];
-	if (rsrc_node->res_state != CAM_ISP_RESOURCE_STATE_AVAILABLE) {
+	if (is_update) {
+		/* Still flagged means no other context has claimed it */
+		if (!rsrc_node->is_per_port_acquire) {
+			CAM_ERR(CAM_ISP,
+				"Res_id %d not available to claim state:%d",
+				vfe_out_res_id, rsrc_node->res_state);
+			return -EBUSY;
+		}
+	} else if (rsrc_node->res_state != CAM_ISP_RESOURCE_STATE_AVAILABLE) {
 		CAM_ERR(CAM_ISP, "Resource not available: Res_id %d state:%d",
 			vfe_out_res_id, rsrc_node->res_state);
 		return -EBUSY;
@@ -2443,7 +2479,12 @@ static int cam_vfe_bus_acquire_vfe_out(void *bus_priv, void *acquire_args,
 				return -EINVAL;
 			}
 		}
-		rsrc_data->common_data->num_sec_out++;
+		/*
+		 * A claim must not add a reference: the group's acquire took
+		 * the only one, and the group's release drops exactly one.
+		 */
+		if (!is_update)
+			rsrc_data->common_data->num_sec_out++;
 	}
 	mutex_unlock(&rsrc_data->common_data->bus_mutex);
 
@@ -2467,6 +2508,20 @@ static int cam_vfe_bus_acquire_vfe_out(void *bus_priv, void *acquire_args,
 		CAM_ISP_RES_COMP_GROUP_NONE &&
 		out_acquire_args->out_port_info->comp_grp_id <
 		CAM_ISP_RES_COMP_GROUP_ID_MAX)) {
+
+		/*
+		 * Unreachable: per-port covers only single-WM non-dual RDI
+		 * ports. Refuse rather than run the reserve a second time,
+		 * which would list_del the group off the free list again and
+		 * take an acquire_dev_cnt reference nothing drops.
+		 */
+		if (is_update) {
+			CAM_ERR(CAM_ISP,
+				"VFE%d Res_id %d per port claim of a composite group is not supported",
+				rsrc_data->common_data->core_index,
+				vfe_out_res_id);
+			return -EINVAL;
+		}
 
 		rc = cam_vfe_bus_acquire_comp_grp(ver2_bus_priv,
 			out_acquire_args->out_port_info,
@@ -2494,7 +2549,9 @@ static int cam_vfe_bus_acquire_vfe_out(void *bus_priv, void *acquire_args,
 			i,
 			&rsrc_data->wm_res[i],
 			&client_done_mask,
-			out_acquire_args->is_dual);
+			out_acquire_args->is_dual,
+			acq_args->per_port_acquire,
+			is_update);
 		if (rc) {
 			CAM_ERR(CAM_ISP,
 				"VFE%d WM acquire failed for Out %d rc=%d",
@@ -2503,18 +2560,36 @@ static int cam_vfe_bus_acquire_vfe_out(void *bus_priv, void *acquire_args,
 			goto release_wm;
 		}
 
-		if (rsrc_data->comp_grp)
+		/*
+		 * Not repeated on a claim: the group's reserve already OR'd
+		 * this WM's done mask into the composite mask.
+		 */
+		if (!is_update && rsrc_data->comp_grp)
 			cam_vfe_bus_add_wm_to_comp_grp(rsrc_data->comp_grp,
 				client_done_mask);
 	}
 
-	rsrc_node->res_state = CAM_ISP_RESOURCE_STATE_RESERVED;
+	if (is_update) {
+		rsrc_node->is_per_port_acquire = false;
+	} else {
+		rsrc_node->res_state = CAM_ISP_RESOURCE_STATE_RESERVED;
+		rsrc_node->is_per_port_acquire = acq_args->per_port_acquire;
+	}
 	out_acquire_args->rsrc_node = rsrc_node;
 
-	CAM_DBG(CAM_ISP, "Acquire successful");
+	CAM_DBG(CAM_ISP, "%s successful VFE%d Res_id %d",
+		is_update ? "Claim" : "Acquire",
+		rsrc_data->common_data->core_index, vfe_out_res_id);
 	return rc;
 
 release_wm:
+	/*
+	 * On a failed claim the WMs and composite group still belong to the
+	 * sensor group, which a streaming sibling may be using.
+	 */
+	if (is_update)
+		return rc;
+
 	for (i--; i >= 0; i--)
 		cam_vfe_bus_release_wm(ver2_bus_priv, rsrc_data->wm_res[i]);
 
@@ -2522,6 +2597,38 @@ release_wm:
 		rsrc_data->comp_grp);
 
 	return rc;
+}
+
+static int cam_vfe_bus_acquire_vfe_out(void *bus_priv, void *acquire_args,
+	uint32_t args_size)
+{
+	return cam_vfe_bus_acquire_vfe_out_internal(bus_priv, acquire_args,
+		args_size, false);
+}
+
+/*
+ * CAM_ISP_HW_CMD_UPDATE_VFE_OUT_RES_DATA: re-dress a group-reserved VFE_OUT
+ * with the claiming context's callbacks, tasklet, CDM ops and out-port.
+ */
+static int cam_vfe_bus_ver2_update_res_vfe_out(void *bus_priv, void *cmd_args,
+	uint32_t args_size)
+{
+	struct cam_vfe_resource_update   *res_update;
+
+	if (!bus_priv || !cmd_args) {
+		CAM_ERR(CAM_ISP, "Invalid Param");
+		return -EINVAL;
+	}
+
+	res_update = (struct cam_vfe_resource_update *)cmd_args;
+	if (!res_update->vfe_acquire) {
+		CAM_ERR(CAM_ISP, "Error, no acquire args");
+		return -EINVAL;
+	}
+
+	return cam_vfe_bus_acquire_vfe_out_internal(bus_priv,
+		res_update->vfe_acquire,
+		sizeof(struct cam_vfe_acquire_args), true);
 }
 
 static int cam_vfe_bus_release_vfe_out(void *bus_priv, void *release_args,
@@ -4068,6 +4175,10 @@ static int cam_vfe_bus_process_cmd(
 		vfe_bus_cap->support_consumed_addr =
 			bus_priv->common_data.support_consumed_addr;
 
+		break;
+	case CAM_ISP_HW_CMD_UPDATE_VFE_OUT_RES_DATA:
+		rc = cam_vfe_bus_ver2_update_res_vfe_out(priv, cmd_args,
+			arg_size);
 		break;
 	default:
 		CAM_ERR_RATE_LIMIT(CAM_ISP, "Invalid camif process command:%d",

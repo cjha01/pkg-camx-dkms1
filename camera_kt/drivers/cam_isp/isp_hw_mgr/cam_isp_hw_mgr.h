@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * Copyright (c) 2017-2020, The Linux Foundation. All rights reserved.
- * Copyright (c) 2023 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
 #ifndef _CAM_ISP_HW_MGR_H_
@@ -68,6 +68,23 @@ struct cam_isp_hw_mgr {
  *                       acquired
  * @is_secure            informs whether the resource is in secure mode or not
  * @num_children:        number of the child resource node.
+ * @per_port:            per-port-only scratch, written at acquire time by
+ *                       cam_ife_hw_mgr_update_vc_dt_stream_grp() and read
+ *                       immediately after by the CSID reserve call that
+ *                       consumes it. Meaningless unless the owning context
+ *                       has per_port_en set. Grouped in a named sub-struct so
+ *                       every use site reads as per-port rather than looking
+ *                       like generic resource state.
+ * @per_port.vc:            vc value distributed to this resource
+ * @per_port.dt:            dt value distributed to this resource
+ * @per_port.decode_format: decode format distributed to this resource
+ * @per_port.cid:           CID this path was reserved against, on a
+ *                       group-owned CSID PATH wrapper only. Outlives the
+ *                       acquire call, unlike the three fields above: a sibling
+ *                       claiming this path needs it to find the matching CID in
+ *                       its group's pool and link that too, without which the
+ *                       CSI2 RX is never programmed for that sibling (see
+ *                       cam_ife_hw_mgr_link_csid_cid_res()).
  *
  */
 struct cam_isp_hw_mgr_res {
@@ -78,6 +95,12 @@ struct cam_isp_hw_mgr_res {
 	struct cam_isp_resource_node    *hw_res[CAM_ISP_HW_SPLIT_MAX];
 	uint32_t                         is_secure;
 	uint32_t                         num_children;
+	struct {
+		uint32_t                 vc;
+		uint32_t                 dt;
+		uint32_t                 decode_format;
+		uint32_t                 cid;
+	} per_port;
 };
 
 

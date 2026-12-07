@@ -260,6 +260,15 @@ struct cam_req_mgr_link_control {
 };
 
 /**
+ * Request Manager : Link properties codes
+ * @CAM_LINK_PROPERTY_NONE                     : No special property
+ * @CAM_LINK_PROPERTY_SENSOR_EXTERNAL_RECOVERY : Extend SOF freeze delay to
+ *                                               allow external PHY recovery
+ */
+#define CAM_LINK_PROPERTY_NONE                      0
+#define CAM_LINK_PROPERTY_SENSOR_EXTERNAL_RECOVERY  BIT(1)
+
+/**
  * cam_req_mgr specific opcode ids
  */
 #define CAM_REQ_MGR_CREATE_DEV_NODES            (CAM_COMMON_OPCODE_MAX + 1)
@@ -501,6 +510,10 @@ struct cam_mem_cache_ops_cmd {
  * @CAM_REQ_MGR_ERROR_TYPE_SOF_FREEZE: SOF freeze, can be recovered
  * @CAM_REQ_MGR_ERROR_TYPE_FULL_RECOVERY: Full recovery, can be recovered
  * @CAM_REQ_MGR_ERROR_TYPE_PAGE_FAULT: page fault, can be recovered
+ * @CAM_REQ_MGR_ERROR_TYPE_SOF_FREEZE_FATAL: SOF freeze persisted after the
+ * extended watchdog window, falling back to standard reset
+ * @CAM_REQ_MGR_ERROR_TYPE_ISP_FATAL: Fatal ISP error on a link that has
+ * external recovery enabled
  */
 #define CAM_REQ_MGR_ERROR_TYPE_DEVICE           0
 #define CAM_REQ_MGR_ERROR_TYPE_REQUEST          1
@@ -509,6 +522,8 @@ struct cam_mem_cache_ops_cmd {
 #define CAM_REQ_MGR_ERROR_TYPE_SOF_FREEZE       4
 #define CAM_REQ_MGR_ERROR_TYPE_FULL_RECOVERY    5
 #define CAM_REQ_MGR_ERROR_TYPE_PAGE_FAULT       6
+#define CAM_REQ_MGR_ERROR_TYPE_SOF_FREEZE_FATAL 7
+#define CAM_REQ_MGR_ERROR_TYPE_ISP_FATAL        8
 
 /**
  * struct cam_req_mgr_error_msg

@@ -1,8 +1,12 @@
-camx-dkms (1.0.9-0qli3~) UNRELEASED; urgency=medium
+camx-dkms (1.0.13-0qli1~) UNRELEASED; urgency=medium
 
+  [ CamX Maintainers ]
   * WIP — update changelog before next release
 
- -- CamX Maintainers <camx.maintainers@qti.qualcomm.com>  Wed, 18 Nov 2026 18:21:08 +0000
+  [ GitHub Service Bot ]
+  * New upstream release
+
+ -- GitHub Service Bot <githubservice@qti.qualcomm.com>  Mon, 07 Dec 2026 14:49:24 +0000
 
 camx-dkms (1.0.9-0qli2) resolute; urgency=medium
 

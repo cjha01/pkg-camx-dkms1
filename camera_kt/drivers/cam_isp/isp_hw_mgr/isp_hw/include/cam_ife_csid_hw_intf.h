@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * Copyright (c) 2017-2020, The Linux Foundation. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
 #ifndef _CAM_CSID_HW_INTF_H_
@@ -13,6 +14,13 @@
 #define CAM_IFE_CSID_HW_NUM_MAX                        7
 #define CAM_IFE_CSID_RDI_MAX                           4
 #define CAM_IFE_CSID_UDI_MAX                           3
+
+/*
+ * csid_debug bit set by the IFE hw manager (not the ife_csid_debug
+ * debugfs value) when enable_cdr_sweep_debug is on: the CSID relays its
+ * CSI2 RX status and counters to CSIPHY for the csiphy_qmargin read-out.
+ */
+#define CAM_IFE_CSID_DEBUG_ENABLE_CDR_SWEEP            BIT(10)
 
 /**
  * enum cam_ife_pix_path_res_id - Specify the csid patch
@@ -108,6 +116,9 @@ struct cam_isp_in_port_generic_info {
 	uint32_t                        ppp_count;
 	uint32_t                        rdi_count;
 	uint32_t                        udi_count;
+	uint32_t                        sensor_id;
+	uint32_t                        feature_flag;
+	bool                            per_port_en;
 	uint32_t                        lcr_count;
 	uint32_t                        ife_rd_count;
 	struct cam_isp_out_port_generic_info    *data;
@@ -152,6 +163,27 @@ struct cam_csid_hw_reserve_resource_args {
 	cam_hw_mgr_event_cb_func                  event_cb;
 	uint32_t                                  phy_sel;
 	bool                                      can_use_lite;
+	bool                                      per_port_acquire;
+	uint32_t                                  vc;
+	uint32_t                                  dt;
+	uint32_t                                  decode_format;
+	uint32_t                                  per_port_grp_index;
+};
+
+/**
+ * struct cam_csid_resource_update - args for CAM_ISP_HW_CMD_UPDATE_CSID_RES_DATA
+ *
+ * @res:          group-owned path node being claimed by a per-port context.
+ *                Must still be flagged is_per_port_acquire, i.e. no other
+ *                context has claimed it yet.
+ * @csid_acquire: the claiming context's acquire args. Consumed exactly as
+ *                cam_ife_csid_path_reserve() would consume them, so vc/dt
+ *                must still carry the pool entry's pair rather than the
+ *                context's in_port->vc[0].
+ */
+struct cam_csid_resource_update {
+	struct cam_isp_resource_node             *res;
+	struct cam_csid_hw_reserve_resource_args *csid_acquire;
 };
 
 /**

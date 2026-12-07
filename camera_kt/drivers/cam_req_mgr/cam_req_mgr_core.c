@@ -2172,6 +2172,35 @@ static void __cam_req_mgr_notify_sof_freeze(
 }
 
 /**
+ * __cam_req_mgr_notify_v4l2_error_event()
+ *
+ * @brief   : Notify UMD about an error on the link via v4l2 event
+ * @session : session on which the link belongs
+ * @link    : link on which the error was detected
+ * @error_type : error_type bits to report (camera_kt's cam_req_mgr_error_msg
+ *               has no error_code field, so these are OR'd into error_type)
+ *
+ */
+static int __cam_req_mgr_notify_v4l2_error_event(
+	struct cam_req_mgr_core_session *session,
+	struct cam_req_mgr_core_link    *link,
+	uint32_t error_type)
+{
+	int32_t rc = 0;
+	struct cam_req_mgr_message msg = {0};
+
+	msg.session_hdl = session->session_hdl;
+	msg.u.err_msg.error_type = error_type;
+	msg.u.err_msg.request_id = 0;
+	msg.u.err_msg.link_hdl   = link->link_hdl;
+	msg.u.err_msg.resource_size = 0;
+
+	rc = cam_req_mgr_notify_message(&msg,
+			V4L_EVENT_CAM_REQ_MGR_ERROR, V4L_EVENT_CAM_REQ_MGR_EVENT);
+	return rc;
+}
+
+/**
  * __cam_req_mgr_process_sof_freeze()
  *
  * @brief : Apoptosis - Handles case when connected devices are not responding
@@ -2184,7 +2213,6 @@ static int __cam_req_mgr_process_sof_freeze(void *priv, void *data)
 	struct cam_req_mgr_core_link    *link = NULL;
 	struct cam_req_mgr_req_queue    *in_q = NULL;
 	struct cam_req_mgr_core_session *session = NULL;
-	struct cam_req_mgr_message       msg;
 	int rc = 0;
 	int64_t last_applied_req_id = -EINVAL;
 
@@ -2224,16 +2252,30 @@ static int __cam_req_mgr_process_sof_freeze(void *priv, void *data)
 		session->session_hdl, link->link_hdl, link->max_delay,
 		last_applied_req_id);
 
-	__cam_req_mgr_notify_sof_freeze(link);
-	memset(&msg, 0, sizeof(msg));
-
-	msg.session_hdl = session->session_hdl;
-	msg.u.err_msg.error_type = CAM_REQ_MGR_ERROR_TYPE_SOF_FREEZE;
-	msg.u.err_msg.request_id = 0;
-	msg.u.err_msg.link_hdl   = link->link_hdl;
-
-	rc = cam_req_mgr_notify_message(&msg,
-		V4L_EVENT_CAM_REQ_MGR_ERROR, V4L_EVENT_CAM_REQ_MGR_EVENT);
+	if ((link->watchdog) && (link->watchdog->extend_timer.expiry > 0) &&
+		!(link->watchdog->extend_timer.is_extended)) {
+		link->watchdog->extend_timer.is_extended = true;
+		crm_timer_modify(link->watchdog, link->watchdog->extend_timer.expiry);
+		CAM_WARN(CAM_CRM,
+			"link:%x watchdog extended to %d ms, waiting for SOF",
+			link->link_hdl, link->watchdog->extend_timer.expiry);
+		rc = __cam_req_mgr_notify_v4l2_error_event(session, link,
+				CAM_REQ_MGR_ERROR_TYPE_SOF_FREEZE);
+	} else {
+		if ((link->watchdog) && (link->watchdog->extend_timer.expiry > 0)) {
+			link->watchdog->extend_timer.is_extended = false;
+			CAM_ERR(CAM_CRM,
+				"link:%x extended WDG expiry, SOF freeze ERR_FATAL, last_req_id:%lld",
+				link->link_hdl, last_applied_req_id);
+			__cam_req_mgr_notify_sof_freeze(link);
+			rc = __cam_req_mgr_notify_v4l2_error_event(session, link,
+					CAM_REQ_MGR_ERROR_TYPE_SOF_FREEZE_FATAL);
+		} else {
+			__cam_req_mgr_notify_sof_freeze(link);
+			rc = __cam_req_mgr_notify_v4l2_error_event(session, link,
+					CAM_REQ_MGR_ERROR_TYPE_SOF_FREEZE);
+		}
+	}
 
 	if (rc)
 		CAM_ERR(CAM_CRM,
@@ -3555,6 +3597,9 @@ static int cam_req_mgr_cb_notify_trigger(
 		(trigger == CAM_TRIGGER_POINT_SOF))
 		link->watchdog->pause_timer = false;
 
+	if ((link->watchdog) && (link->watchdog->extend_timer.expiry > 0))
+		link->watchdog->extend_timer.is_extended = false;
+
 	if (__cam_req_mgr_is_multi_trigger_link(link)) {
 		if (trigger_id < 0 ||
 				trigger_id >= link->num_trigger_devices ||
@@ -4561,6 +4606,27 @@ int cam_req_mgr_link_control(struct cam_req_mgr_link_control *control)
 			}
 			/* Pause the timer before sensor stream on */
 			link->watchdog->pause_timer = true;
+
+			/* External timeout for SOF freeze handling */
+			link->watchdog->extend_timer.expiry = control->reserved;
+			if (link->watchdog->extend_timer.expiry > 0) {
+				link->watchdog->extend_timer.is_extended = false;
+				for (j = 0; j < link->num_devs; j++) {
+					dev = &link->l_dev[j];
+					evt_data.evt_type = CAM_REQ_MGR_LINK_EVT_UPDATE_PROPERTIES;
+					evt_data.link_hdl = link->link_hdl;
+					evt_data.dev_hdl = dev->dev_hdl;
+					evt_data.req_id = 0;
+					evt_data.u.properties_mask =
+						CAM_LINK_PROPERTY_SENSOR_EXTERNAL_RECOVERY;
+					if (dev->ops && dev->ops->process_evt)
+						dev->ops->process_evt(&evt_data);
+				}
+				CAM_DBG(CAM_CRM,
+					"SOF Freeze extended expiry configured for link: 0x%x, extend_timeout: %d ms",
+					link->link_hdl, link->watchdog->extend_timer.expiry);
+			}
+
 			/* notify nodes */
 			for (j = 0; j < link->num_devs; j++) {
 				dev = &link->l_dev[j];
