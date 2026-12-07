@@ -309,6 +309,21 @@ int cam_flash_get_dt_data(struct cam_flash_ctrl *fctrl,
 		goto free_soc_private;
 	}
 
+	/*
+	 * flash-type selects PMIC/I2C/GPIO routing and must be parsed
+	 * unconditionally: the WLED/PMIC trigger config below is not
+	 * present on I2C-only flash boards, which would otherwise leave
+	 * flash_type stuck at its kzalloc'd default of CAM_FLASH_TYPE_PMIC.
+	 */
+	rc = of_property_read_u32(of_node, "flash-type",
+		&((struct cam_flash_private_soc *)soc_info->soc_private)->flash_type);
+	if (rc) {
+		CAM_DBG(CAM_FLASH, "flash-type read failed rc=%d, default to PMIC", rc);
+		((struct cam_flash_private_soc *)soc_info->soc_private)->flash_type =
+			CAM_FLASH_TYPE_PMIC;
+	}
+	rc = 0;
+
 #if __or(IS_ENABLED(CONFIG_LEDS_QPNP_FLASH_V2), \
 			IS_ENABLED(CONFIG_LEDS_QTI_FLASH))
 	rc = cam_get_source_node_info(of_node, fctrl, soc_info->soc_private);

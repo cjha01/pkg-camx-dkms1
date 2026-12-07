@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * Copyright (c) 2017-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
 #ifndef _CAM_VFE_HW_INTF_H_
@@ -197,6 +198,11 @@ struct cam_vfe_hw_vfe_in_acquire_args {
  * @vfe_out:                 Acquire args for VFE_OUT
  * @vfe_bus_rd               Acquire args for VFE_BUS_READ
  * @vfe_in:                  Acquire args for VFE_IN
+ * @per_port_acquire:        Acquire is being made on a sensor group's behalf
+ *                           rather than for the acquiring context. The node is
+ *                           left flagged is_per_port_acquire so that the first
+ *                           context to claim it can re-dress it through
+ *                           CAM_ISP_HW_CMD_UPDATE_VFE_{SRC,OUT}_RES_DATA.
  */
 struct cam_vfe_acquire_args {
 	enum cam_isp_resource_type           rsrc_type;
@@ -204,11 +210,32 @@ struct cam_vfe_acquire_args {
 	void                                *priv;
 	cam_hw_mgr_event_cb_func             event_cb;
 	void                                *buf_done_controller;
+	bool                                 per_port_acquire;
 	union {
 		struct cam_vfe_hw_vfe_out_acquire_args     vfe_out;
 		struct cam_vfe_hw_vfe_bus_rd_acquire_args  vfe_bus_rd;
 		struct cam_vfe_hw_vfe_in_acquire_args      vfe_in;
 	};
+};
+
+/**
+ * struct cam_vfe_resource_update - args for the VFE re-dress commands
+ *                      CAM_ISP_HW_CMD_UPDATE_VFE_SRC_RES_DATA and
+ *                      CAM_ISP_HW_CMD_UPDATE_VFE_OUT_RES_DATA
+ *
+ * @priv:               Context data of the claiming context
+ * @res:                group-owned VFE_IN / VFE_OUT node being claimed by a
+ *                      per-port context. Must still be flagged
+ *                      is_per_port_acquire, i.e. no other context has claimed
+ *                      it yet.
+ * @vfe_acquire:        the claiming context's acquire args. Consumed exactly as
+ *                      the matching reserve/acquire call would consume them.
+ *
+ */
+struct cam_vfe_resource_update {
+	void                                *priv;
+	struct cam_isp_hw_mgr_res           *res;
+	struct cam_vfe_acquire_args         *vfe_acquire;
 };
 
 /*

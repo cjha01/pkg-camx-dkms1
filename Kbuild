@@ -278,6 +278,7 @@ camera_$(CAMERA_ARCH)-$(CONFIG_SPECTRA_ISP) += \
 	camera_kt/drivers/cam_isp/isp_hw_mgr/isp_hw/vfe_hw/vfe17x/cam_vfe.o \
 	camera_kt/drivers/cam_isp/isp_hw_mgr/cam_isp_hw_mgr.o \
 	camera_kt/drivers/cam_isp/isp_hw_mgr/cam_ife_hw_mgr.o \
+	camera_kt/drivers/cam_isp/isp_hw_mgr/cam_ife_hw_mgr_addons.o \
 	camera_kt/drivers/cam_isp/cam_isp_dev.o \
 	camera_kt/drivers/cam_isp/cam_isp_context.o \
 	camera_kt/drivers/cam_isp/isp_hw_mgr/isp_hw/top_tpg/cam_top_tpg_ver2.o \

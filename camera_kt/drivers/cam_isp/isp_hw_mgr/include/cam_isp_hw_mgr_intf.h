@@ -37,6 +37,10 @@
  */
 #define CAM_ISP_CTX_CFG_MAX                     25
 
+/* ctx get virtual rdi mapping callback function type */
+typedef int (*cam_hw_get_virtual_rdi_mapping_cb_func)(void *context,
+	uint32_t out_port, bool is_virtual_rdi);
+
 /**
  *  enum cam_isp_hw_event_type - Collection of the ISP hardware events
  */
@@ -137,6 +141,9 @@ struct cam_isp_bw_config_internal {
  * @num_reg_dump_buf:      Count of descriptors in reg_dump_buf_desc
  * @packet                 CSL packet from user mode driver
  * @kmd_cmd_buff_info:         reference to kmd buffer
+ * @virtual_rdi_mapping_cb: virtual rdi mapping cb function for
+ *                          respective sensor via ife_ctx
+ * @per_port_enable:        Indicates if per-port feature is enabled or not
  *
  */
 struct cam_isp_prepare_hw_update_data {
@@ -154,6 +161,8 @@ struct cam_isp_prepare_hw_update_data {
 	uint32_t                              num_reg_dump_buf;
 	struct cam_packet                     *packet;
 	struct cam_kmd_buf_info               kmd_cmd_buff_info;
+	cam_hw_get_virtual_rdi_mapping_cb_func virtual_rdi_mapping_cb;
+	bool                                   per_port_enable;
 };
 
 

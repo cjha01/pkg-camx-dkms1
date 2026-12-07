@@ -828,6 +828,13 @@ static int cam_sensor_match_id(struct cam_sensor_ctrl_t *s_ctrl)
 		return -EINVAL;
 	}
 
+	if (s_ctrl->hw_no_ops) {
+		CAM_DBG(CAM_SENSOR,
+			"slot[%d]: sensor ID transaction skipped, hw_no_ops enabled",
+			s_ctrl->soc_info.index);
+		return rc;
+	}
+
 	rc = camera_io_dev_read(
 		&(s_ctrl->io_master_info),
 		slave_info->sensor_id_reg_addr,
@@ -928,13 +935,15 @@ int32_t cam_sensor_driver_cmd(struct cam_sensor_ctrl_t *s_ctrl,
 				goto free_power_settings;
 			}
 
-			if (!strcmp(HDMI_SENSOR_NAME,s_ctrl->io_master_info.client->name))
-			{
-				cam_hdmi_bdg_set_cam_ctrl(s_ctrl);
-			}
-			if (!strcmp(DP_SENSOR_NAME,s_ctrl->io_master_info.client->name))
-			{
-				cam_dp_bdg_set_cam_ctrl(s_ctrl);
+			if (s_ctrl->io_master_info.client) {
+				if (!strcmp(HDMI_SENSOR_NAME,s_ctrl->io_master_info.client->name))
+				{
+					cam_hdmi_bdg_set_cam_ctrl(s_ctrl);
+				}
+				if (!strcmp(DP_SENSOR_NAME,s_ctrl->io_master_info.client->name))
+				{
+					cam_dp_bdg_set_cam_ctrl(s_ctrl);
+				}
 			}
 		}
 
@@ -1273,8 +1282,13 @@ int32_t cam_sensor_driver_cmd(struct cam_sensor_ctrl_t *s_ctrl,
 		}
 
 		if (s_ctrl->i2c_data.read_settings.is_settings_valid) {
-			rc = cam_sensor_apply_settings(s_ctrl, 0,
-				CAM_SENSOR_PACKET_OPCODE_SENSOR_READ);
+			if (!s_ctrl->hw_no_ops)
+				rc = cam_sensor_apply_settings(s_ctrl, 0,
+					CAM_SENSOR_PACKET_OPCODE_SENSOR_READ);
+			else
+				CAM_DBG(CAM_SENSOR,
+					"slot[%d]: read settings transaction skipped, hw_no_ops enabled",
+					s_ctrl->soc_info.index);
 			if (rc < 0) {
 				CAM_ERR(CAM_SENSOR,
 					"cannot apply read settings");
@@ -1389,7 +1403,7 @@ int cam_sensor_power(struct v4l2_subdev *sd, int on)
 
 int cam_sensor_power_up(struct cam_sensor_ctrl_t *s_ctrl)
 {
-	int rc;
+	int rc = 0;
 	struct cam_sensor_power_ctrl_t *power_info;
 	struct cam_camera_slave_info *slave_info;
 	struct cam_hw_soc_info *soc_info;
@@ -1397,6 +1411,13 @@ int cam_sensor_power_up(struct cam_sensor_ctrl_t *s_ctrl)
 	if (!s_ctrl) {
 		CAM_ERR(CAM_SENSOR, "failed: %pK", s_ctrl);
 		return -EINVAL;
+	}
+
+	if (s_ctrl->hw_no_ops) {
+		CAM_DBG(CAM_SENSOR,
+			"slot[%d]: power up transaction skipped, hw_no_ops enabled",
+			s_ctrl->soc_info.index);
+		return rc;
 	}
 
 	power_info = &s_ctrl->sensordata->power_info;
@@ -1458,6 +1479,13 @@ int cam_sensor_power_down(struct cam_sensor_ctrl_t *s_ctrl)
 	if (!s_ctrl) {
 		CAM_ERR(CAM_SENSOR, "failed: s_ctrl %pK", s_ctrl);
 		return -EINVAL;
+	}
+
+	if (s_ctrl->hw_no_ops) {
+		CAM_DBG(CAM_SENSOR,
+			"slot[%d]: power down transaction skipped, hw_no_ops enabled",
+			s_ctrl->soc_info.index);
+		return rc;
 	}
 
 	power_info = &s_ctrl->sensordata->power_info;
@@ -1549,8 +1577,13 @@ int cam_sensor_apply_settings(struct cam_sensor_ctrl_t *s_ctrl,
 		if (i2c_set->is_settings_valid == 1) {
 			list_for_each_entry(i2c_list,
 				&(i2c_set->list_head), list) {
-				rc = cam_sensor_i2c_modes_util(s_ctrl,
-					i2c_list);
+				if (!s_ctrl->hw_no_ops)
+					rc = cam_sensor_i2c_modes_util(s_ctrl,
+						i2c_list);
+				else
+					CAM_DBG(CAM_SENSOR,
+						"slot[%d]: I2C settings transaction skipped, hw_no_ops enabled",
+						s_ctrl->soc_info.index);
 				if (rc < 0) {
 					CAM_ERR(CAM_SENSOR,
 						"Failed to apply settings: %d",
@@ -1571,8 +1604,13 @@ int cam_sensor_apply_settings(struct cam_sensor_ctrl_t *s_ctrl,
 			i2c_set[offset].request_id == req_id) {
 			list_for_each_entry(i2c_list,
 				&(i2c_set[offset].list_head), list) {
-				rc = cam_sensor_i2c_modes_util(s_ctrl,
-					i2c_list);
+				if (!s_ctrl->hw_no_ops)
+					rc = cam_sensor_i2c_modes_util(s_ctrl,
+						i2c_list);
+				else
+					CAM_DBG(CAM_SENSOR,
+						"slot[%d]: per-frame I2C transaction skipped for req %llu, hw_no_ops enabled",
+						s_ctrl->soc_info.index, req_id);
 				if (rc < 0) {
 					CAM_ERR(CAM_SENSOR,
 						"Failed to apply settings: %d",

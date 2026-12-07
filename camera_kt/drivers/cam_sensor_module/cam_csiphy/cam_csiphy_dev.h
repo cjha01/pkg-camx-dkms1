@@ -49,10 +49,15 @@
 #define CSIPHY_2PH_REGS                  5
 #define CSIPHY_3PH_REGS                  6
 #define CSIPHY_SKEW_CAL                  7
+#define CSIPHY_QMARGIN_PGM_DELAY         8
 
 #define CSIPHY_MAX_INSTANCES_PER_PHY     3
+#define CSIPHY_MAX_INSTANCES_PER_AGGREG_RX_PHY 6
+
+#define CSIPHY_QMARGIN_CMN_STATUS_REG_COUNT  11
 
 #define CAM_CSIPHY_MAX_DPHY_LANES    4
+#define CAM_CSIPHY_MAX_DPHY_DL_CLK_LANES    (CAM_CSIPHY_MAX_DPHY_LANES + 1)
 #define CAM_CSIPHY_MAX_CPHY_LANES    3
 #define CAM_CSIPHY_MAX_CPHY_DPHY_COMBO_LN    3
 
@@ -141,6 +146,53 @@ struct csiphy_reg_t {
 	int32_t  reg_data;
 	int32_t  delay;
 	uint32_t csiphy_param_type;
+};
+
+/**
+ * struct csiphy_qmargin_csid_output
+ * @csi2_rx_status:       CSID csi2 rx IRQ status (SOT[7:4] / EOT[3:0] captured)
+ * @csi2_total_crc_err:   CSID csi2 rx total CRC error count
+ * @csi2_total_pkts_rcvd: CSID csi2 rx total packets received count
+ * @csi2_err_seen:        Whether a csi2 rx error has been latched
+ */
+struct csiphy_qmargin_csid_output {
+	uint32_t csi2_rx_status;
+	uint32_t csi2_total_crc_err;
+	uint32_t csi2_total_pkts_rcvd;
+	bool     csi2_err_seen;
+};
+
+/**
+ * struct csiphy_dphy_qmargin_config - Per-lane 2-phase (DPHY) qmargin config
+ *
+ * @regs            : Register definition (addr, data, delay, param_type)
+ * @lane_idx        : Lane index (0-3 for data lanes, 4 for clock lane)
+ * @is_2ph_clk_lane : 1 if this is a clock lane, 0 if data lane
+ * @is_lane_enable  : 1 if this lane is enabled/active
+ */
+struct csiphy_dphy_qmargin_config {
+	struct csiphy_reg_t regs;
+	uint32_t lane_idx;
+	bool     is_2ph_clk_lane;
+	bool     is_lane_enable;
+};
+
+/**
+ * struct csiphy_qmargin_sweep_data
+ * @qmargin_csid_output:        CSID-side status relayed for the last stream
+ * @csiphy_qmargin_output_regs: CSIPHY common status registers read at stop
+ * @pgm_delay:                  Captured PGM delay defaults (data lanes 0-3, clock lane 4)
+ * @bw:                         Data rate of the last configured stream
+ * @is_combo_mode:              Whether the PHY is in DPHY combo mode
+ * @lane_cnt:                   Number of data lanes of the last configured stream
+ */
+struct csiphy_qmargin_sweep_data {
+	struct csiphy_qmargin_csid_output qmargin_csid_output;
+	uint32_t csiphy_qmargin_output_regs[CSIPHY_QMARGIN_CMN_STATUS_REG_COUNT];
+	struct csiphy_dphy_qmargin_config pgm_delay[CAM_CSIPHY_MAX_DPHY_DL_CLK_LANES];
+	uint64_t bw;
+	uint32_t is_combo_mode;
+	uint8_t  lane_cnt;
 };
 
 struct csiphy_device;
@@ -235,6 +287,16 @@ struct cam_csiphy_param {
 };
 
 /**
+ * cam_lanes_assigned_info     :  Provides info on each lane assign
+ * @lane_assign                :  Lane sensor will be using
+ * @lane_assign_cnt            :  Number of sensors having same lane assign
+ */
+struct cam_lanes_assigned_info {
+	int16_t                    lane_assign;
+	uint8_t                    lane_assign_cnt;
+};
+
+/**
  * struct csiphy_device
  * @device_name:                Device name
  * @pdev:                       Platform device
@@ -268,6 +330,7 @@ struct cam_csiphy_param {
  * @ops:                        KMD operations
  * @crm_cb:                     Callback API pointers
  * @enable_irq_dump:            Debugfs variable to enable hw IRQ register dump
+ * @is_aggregator_rx           : Is PHY an RX for aggregator
  */
 struct csiphy_device {
 	char                           device_name[CAM_CTX_DEV_NAME_MAX_LENGTH];
@@ -285,7 +348,7 @@ struct csiphy_device {
 	uint8_t                        num_irq_registers;
 	struct cam_subdev              v4l2_dev_str;
 	struct cam_csiphy_param        csiphy_info[
-					CSIPHY_MAX_INSTANCES_PER_PHY];
+					CSIPHY_MAX_INSTANCES_PER_AGGREG_RX_PHY];
 	uint32_t                       clk_lane;
 	uint8_t                        rx_clk_src_idx;
 	uint32_t                       acquire_count;
@@ -294,7 +357,7 @@ struct csiphy_device {
 	uint32_t                       cpas_handle;
 	uint64_t                       current_data_rate;
 	uint64_t                       csiphy_cpas_cp_reg_mask[
-					CSIPHY_MAX_INSTANCES_PER_PHY];
+					CSIPHY_MAX_INSTANCES_PER_AGGREG_RX_PHY];
 	uint8_t                        session_max_device_support;
 	uint8_t                        combo_mode;
 	uint8_t                        cphy_dphy_combo_mode;
@@ -302,6 +365,11 @@ struct csiphy_device {
 	struct cam_req_mgr_kmd_ops     ops;
 	struct cam_req_mgr_crm_cb     *crm_cb;
 	bool                           enable_irq_dump;
+	bool                           is_aggregator_rx;
+	uint32_t                       lanes_enabled;
+	struct cam_lanes_assigned_info lanes_assigned[
+					CSIPHY_MAX_INSTANCES_PER_AGGREG_RX_PHY];
+	struct csiphy_qmargin_sweep_data qmargin_data;
 };
 
 /**

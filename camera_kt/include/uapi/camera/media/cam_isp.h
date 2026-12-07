@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note */
 /*
  * Copyright (c) 2016-2021, The Linux Foundation. All rights reserved.
- * Copyright (c) 2023-2025, Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
 #ifndef __UAPI_CAM_ISP_H__
@@ -150,6 +150,11 @@
 #define CAM_ISP_RDI2_PATH         0x20
 #define CAM_ISP_RDI3_PATH         0x40
 
+#define CAM_ISP_VIRTUAL_RDI0_PATH 0x800
+#define CAM_ISP_VIRTUAL_RDI1_PATH 0x1000
+#define CAM_ISP_VIRTUAL_RDI2_PATH 0x2000
+#define CAM_ISP_VIRTUAL_RDI3_PATH 0x4000
+
 /* Per Path Usage Data */
 #define CAM_ISP_USAGE_INVALID     0
 #define CAM_ISP_USAGE_LEFT_PX     1
@@ -171,6 +176,9 @@
 
 /* Feature flag indicator for IOT Dynamic RDI Allocation */
 #define CAM_ISP_PARAM_DYNAMIC_RDI_EN       BIT(10)
+
+#define CAM_ISP_STREAM_GROUP_CFG_MAX        12
+#define CAM_ISP_STREAM_CFG_MAX              6
 
 /* ISP core cfg flag params */
 #define CAM_ISP_PARAM_CORE_CFG_HDR_MUX_SEL BIT(0)
@@ -373,7 +381,9 @@ struct cam_isp_in_port_info {
  *                              This will acquire SFE inline IPP and IFE IPP
  *                              PPP is an exception CSID PPP -> IFE PPP
  * @feature_flag:               See the macros defined under feature flag above
- * @ife_res_1:                  payload for future use
+ * @ife_res_1:                  Deprecated name, kept for UAPI compatibility.
+ *                              Carries the sensor id for the per-port feature,
+ *                              which is named sensor_id elsewhere.
  * @dynamic_rdi_rsrc_mask:      Updated RDI mapping mask when dynamic RDI allocation is enabled
  *                              LSB 16 bits denote which actual hardware path was acquired
  *                              MSB 16 bits denote which interface the just-acquired hw interface
@@ -419,6 +429,41 @@ struct cam_isp_in_port_info_v2 {
         struct cam_isp_out_port_info_v2 data[1];
         __DECLARE_FLEX_ARRAY(struct cam_isp_out_port_info_v2, data_flex);
     };
+};
+
+struct cam_isp_sensor_stream_config {
+	__u32 version;
+	__u32 sensor_id;
+	__u32 context_id;
+	__u32 vc;
+	__u32 dt;
+	__u32 color_filter_arrangement;
+	__u32 decode_format;
+	__u32 path_id;
+	__u32 error_threshold;
+	__u32 sync_id;
+	__u32 frame_freeze_count;
+	__u64 reserved;
+};
+
+struct cam_isp_stream_grp_config {
+	__u32 version;
+	__u32 res_type;
+	__u32 lane_type;
+	__u32 lane_num;
+	__u32 lane_cfg;
+	__u32 feature_mask;
+	__u32 stream_cfg_cnt;
+	__u8 enable_error_recovery;
+	__u32 recovery_threshold;
+	__u32 reserved;
+	struct cam_isp_sensor_stream_config stream_cfg[CAM_ISP_STREAM_CFG_MAX];
+};
+
+struct cam_isp_sensor_group_config {
+	__u32 version;
+	__u32 num_grp_cfg;
+	struct cam_isp_stream_grp_config stream_grp_cfg[CAM_ISP_STREAM_GROUP_CFG_MAX];
 };
 
 /**

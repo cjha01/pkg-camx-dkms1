@@ -27,6 +27,7 @@
 #include "cam_common_util.h"
 #include "cam_compat.h"
 #include "cam_cpas_hw.h"
+#include "camera_main.h"
 #if !defined(USE_DOWNSTREAM_DMA_BUFF)
 #include "cam_buf_mgr.h"
 #endif
@@ -1021,9 +1022,53 @@ static void cam_req_mgr_remove(struct platform_device *pdev)
 
 static int cam_req_mgr_probe(struct platform_device *pdev)
 {
-	int rc = 0;
+	int rc = 0, i;
 	struct component_match *match_list = NULL;
 	struct device *dev = &pdev->dev;
+	struct device_node *np = NULL;
+	struct device *spi_dev = NULL;
+	struct i2c_client *i2c_dev = NULL;
+
+	for (i = 0; i < ARRAY_SIZE(cam_component_spi_drivers); i++) {
+		while ((np = of_find_compatible_node(np, NULL,
+			cam_component_spi_drivers[i]->driver.of_match_table->compatible))) {
+			if (!of_device_is_available(np))
+				continue;
+
+			spi_dev = bus_find_device_by_of_node(&spi_bus_type, np);
+			if (spi_dev) {
+				put_device(spi_dev);
+				continue;
+			}
+
+			CAM_INFO_RATE_LIMIT(CAM_CRM,
+				"SPI device: %s not available, deferring probe",
+				np->full_name);
+			rc = -EPROBE_DEFER;
+			goto end;
+		}
+	}
+
+	for (i = 0; i < ARRAY_SIZE(cam_component_i2c_drivers); i++) {
+		while ((np = of_find_compatible_node(np, NULL,
+			cam_component_i2c_drivers[i]->driver.of_match_table->compatible))) {
+			if (!of_device_is_available(np))
+				continue;
+
+			i2c_dev = of_find_i2c_device_by_node(np);
+			if (i2c_dev) {
+				put_device(&i2c_dev->dev);
+				continue;
+			}
+
+			CAM_INFO_RATE_LIMIT(CAM_CRM,
+				"I2C device: %s not available, deferring probe",
+				np->full_name);
+			rc = -EPROBE_DEFER;
+			goto end;
+		}
+	}
+
 #if !defined(USE_DOWNSTREAM_DMA_BUFF)
 	rc = cam_buf_mgr_init(pdev);
 	if (rc) {
@@ -1051,6 +1096,7 @@ static int cam_req_mgr_probe(struct platform_device *pdev)
 	}
 
 end:
+	of_node_put(np);
 	return rc;
 }
 
